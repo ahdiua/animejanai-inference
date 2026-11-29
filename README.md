@@ -76,7 +76,7 @@ TensorRT Builder Resource；宿主机只需安装兼容的 NVIDIA 驱动。
 ### 1. 选择并下载包
 
 每次 Runtime Action 成功运行后，两个压缩包会一起发布到本仓库的
-[Releases](../../releases) 页面，并标记为 prerelease：
+[Releases](../../releases) 页面。`dev` 构建是预发布版，正式版使用 `v<上游版本>-ahdiua` 标签。
 
 | 文件名中的架构 | 适用 GPU |
 |---|---|

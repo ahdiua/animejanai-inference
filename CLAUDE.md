@@ -7,15 +7,26 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 `origin` is `ahdiua/animejanai-inference`; `upstream` is
 `the-database/animejanai-inference`. Develop on `dev`, integrate upstream there,
 then merge validated changes into `main` for fork releases. Push branches and
-release tags explicitly to `origin` only. Tags belong to each repository:
-creating `v0.9.1` in this fork does not create or change an upstream tag. Avoid
-`git push --mirror` or pushing all tags, since local tags can include upstream
-releases fetched for comparison.
+release tags explicitly to `origin` only.
 
-The fork was rebuilt on upstream `504f42b` (2026-11) instead of merging: upstream
-rewrote its history, so the old merge base was months back. `include/aji.h` is
-byte-identical to upstream (no fork ABI fields); the pre-rebuild `dev` history is
-an ancestor through a `merge -s ours`.
+The current upstream baseline is v0.33.0 (`5d2aa64`). The pre-rebuild fork
+history remains an ancestor through the original `merge -s ours`.
+
+### Upstream sync checklist
+
+1. Merge the upstream release commit into `dev` with `git merge --no-ff`.
+2. Compare `include/aji.h` byte for byte against that release and review
+   any new entry points in the dispatcher, backends and encoder.
+3. Check the upstream RIFE release archive and pin the URL and extracted file
+   digests in `scripts/runtime-models.tsv`. Verify an upgrade with `./deploy.sh --models`.
+4. Check both directions of the generator's RIFE mapping against
+   `aji_rife_model_name` and the selector cases in `sanity/rife_conf_test.cpp`.
+5. Run the local tests below and compare slot outputs, throughput and peak
+   memory with the previous fork build on the same GPU. Verify the prerelease
+   packages and CI before merging `dev` into `main`.
+6. Tag the release merge with an annotated `v<upstream-version>-ahdiua` tag.
+   For this baseline use `v0.33.0-ahdiua`, then `v0.33.0-ahdiua.2`, `.3` and
+   so on for later fixes. Push each intended branch and tag by name.
 
 This fork adds an offline encoding and Ubuntu runtime workflow:
 
@@ -37,7 +48,6 @@ This fork adds an offline encoding and Ubuntu runtime workflow:
   selects NVENC split encoding for Ada (2) and Blackwell (3).
 - `src/aji_trt.cpp` fixes: buffers sized for every step, deferred RIFE keeps
   the pre-RIFE resize in the chain, RIFE factor 1 means no RIFE.
-- `src/kernels.cu`: fused postprocessing matrix + horizontal chroma pass.
 - Models: one manifest, `scripts/runtime-models.tsv` (read through
   `scripts/model-assets.sh`), lists every packaged model with its SHA-256 and
   source; `deploy.sh` and the runtime packager both use it. Layout:
@@ -67,9 +77,8 @@ For local validation, run `cmake --build build -j`, `./build/aji_encode --help`,
 for changed scripts, and the fork tests: `sanity/test_generate_cmd.py`,
 `sanity/test_deploy.py`, `sanity/test_package_download.py`,
 `sanity/test_prune_prereleases.py`; with a GPU, `AJI_ENCODE_BIN=build/aji_encode`
-for `sanity/test_encode_decode.py` and `sanity/test_encode_mux.py`, plus the C/CUDA
-regressions `sanity/trt_configure.c` and `sanity/post_fusion.cu` (build lines
-in their headers). On WSL, put `/usr/lib/wsl/lib` first in `LD_LIBRARY_PATH`
+for `sanity/test_encode_decode.py` and `sanity/test_encode_mux.py`, and the CUDA configuration regression
+`sanity/trt_configure.c` (build instructions in its header). On WSL, put `/usr/lib/wsl/lib` first in `LD_LIBRARY_PATH`
 when a native `libcuda.so.1` is also installed. GPU or pixel-output changes
 need appropriate harness / parity or encoding checks; report when the GPU or
 the Windows/VapourSynth reference setup is unavailable. Keep local video
@@ -787,10 +796,12 @@ built against the new TensorRT usually goes with it. (`runtime-1` is MangaJaNaiC
 CLI-only release.)
 
 RIFE model weights ship from this repo too, under a separate tag
-(`RifeModelsVersion`, currently `models-rife-fp16-2`), converted with
+(`RifeModelsVersion` in the assembler), converted with
 `tools/convert_rife_fp16.py`. Set 2 differs from set 1 only in naming the input's H/W dims,
 which the DirectML backend needs to pin them (~10% faster RIFE there); outputs are
-bit-identical, and TensorRT reuses existing engines (cache names come from the file name).
+bit-identical. The fork pins its archive in `scripts/runtime-models.tsv`. The TensorRT
+cache checks the ONNX source record, so replacing the weights with a file of different
+size or content triggers a rebuild on first use.
 
 ## Shared runtime packs (`aji-runtime.json`)
 
