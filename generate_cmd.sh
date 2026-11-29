@@ -387,31 +387,35 @@ conf_value() {
     printf '%s\n' "$1" | sed -n "s/^[^=]*=[[:space:]]*//p"
 }
 
-# libaji's rife_model_name: 425 -> rife_v4.25, 4251 -> rife_v4.25_lite.
+# Keep these selectors in sync with aji_rife_model_name in src/aji_conf.cpp.
 rife_code_to_name() {
     local code="$1" ensemble="${2:-no}" name
     [[ "$code" =~ ^[0-9]{2,4}$ ]] || return 1
-    if [ "${#code}" -eq 2 ]; then
-        name="rife_v${code:0:1}.${code:1:1}"
-    else
-        name="rife_v${code:0:1}.${code:1:2}"
+    name="rife_v${code:0:1}.${code:1:2}"
+    case "$code" in
+        4262) name+="_heavy" ;;
+        ???1) name+="_lite" ;;
+    esac
+    if [[ "${ensemble,,}" =~ ^(yes|y|1|true|on)$ ]]; then
+        [ "$code" != 4262 ] || return 1
+        name+="_ensemble"
     fi
-    [ "${#code}" -eq 4 ] && [ "${code: -1}" = 1 ] && name+="_lite"
-    [[ "$ensemble" =~ ^([Yy][Ee][Ss]|[Yy]|1|true|on)$ ]] && name+="_ensemble"
     printf '%s\n' "$name"
 }
 
 # The conf code (and ensemble flag) for a rife_v*.onnx basename, checked by
 # mapping it back; prints "<code> <yes|no>".
 rife_name_to_code() {
-    local name="$1" ensemble=no lite=0 major minor code
+    local name="$1" ensemble=no suffix="" major minor code
     if [[ "$name" == *_ensemble ]]; then ensemble=yes; name=${name%_ensemble}; fi
-    if [[ "$name" == *_lite ]]; then lite=1; name=${name%_lite}; fi
+    case "$name" in
+        *_lite) suffix=1; name=${name%_lite} ;;
+        *_heavy) suffix=2; name=${name%_heavy} ;;
+    esac
     [[ "$name" =~ ^rife_v([0-9])\.([0-9]{1,2})$ ]] || return 1
     major=${BASH_REMATCH[1]}
     minor=${BASH_REMATCH[2]}
-    code="${major}${minor}"
-    [ "$lite" -eq 1 ] && code+="1"
+    code="${major}${minor}${suffix}"
     [ "$(rife_code_to_name "$code" "$ensemble")" = "$1" ] || return 1
     printf '%s %s\n' "$code" "$ensemble"
 }

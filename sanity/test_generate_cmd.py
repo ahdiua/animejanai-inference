@@ -190,15 +190,25 @@ bash {q(str(self.directory / 'run_encode.sh'))}
         self.assertNotIn('[slot_', task_conf)
 
     def test_rife_model_codes_round_trip(self):
+        cases = [
+            ('426', 'no', 'rife_v4.26'),
+            ('426', 'yes', 'rife_v4.26_ensemble'),
+            ('4261', 'no', 'rife_v4.26_lite'),
+            ('4121', 'yes', 'rife_v4.12_lite_ensemble'),
+            ('4262', 'no', 'rife_v4.26_heavy'),
+            ('46', 'no', 'rife_v4.6'),
+        ]
         body = SOURCE + '''
-for name in rife_v4.26 rife_v4.6 rife_v4.22_lite rife_v4.25_ensemble rife_v4.6_lite rife_vx; do
-    printf '%s=%s\\n' "$name" "$(rife_name_to_code "$name" || echo invalid)"
+while read -r code ensemble name; do
+    [[ "$(rife_code_to_name "$code" "$ensemble")" == "$name" ]] || exit 1
+    [[ "$(rife_name_to_code "$name")" == "$code $ensemble" ]] || exit 1
+done
+if rife_code_to_name 4262 yes; then exit 1; fi
+for invalid in rife_v4.26_heavy_ensemble rife_v4.25_heavy rife_v4.6_lite rife_vx; do
+    if rife_name_to_code "$invalid"; then exit 1; fi
 done'''
-        result = subprocess.run(['bash', '-c', body], capture_output=True, text=True, timeout=10)
-        self.assertEqual(result.stdout.splitlines(), ['rife_v4.26=426 no', 'rife_v4.6=46 no',
-                                                 'rife_v4.22_lite=4221 no',
-                                                 'rife_v4.25_ensemble=425 yes',
-                                                 'rife_v4.6_lite=invalid', 'rife_vx=invalid'])
+        inputs = ''.join(f'{code} {ensemble} {name}\n' for code, ensemble, name in cases)
+        subprocess.run(['bash', '-c', body], input=inputs, text=True, check=True, timeout=10)
 
 
 if __name__ == '__main__':

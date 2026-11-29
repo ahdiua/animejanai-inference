@@ -252,7 +252,8 @@ cmake -B "${BUILD_DIR}" -S "${PROJECT_ROOT}" -G Ninja \
     -DCMAKE_BUILD_TYPE=Release \
     -DAJI_TRT_ROOT=/usr \
     -DCMAKE_CUDA_ARCHITECTURES="${GPU_ARCH}-real"
-cmake --build "${BUILD_DIR}" --parallel "$(nproc)"
+cmake --build "${BUILD_DIR}" --parallel "$(nproc)" \
+    --target aji aji_trt aji_encode aji_harness aji_kernel_test
 
 PACKAGE_NAME="animejanai-ubuntu24-x86_64-sm${GPU_ARCH}-${PACKAGE_VERSION}"
 STAGE_ROOT="${WORK_DIR}/${PACKAGE_NAME}"
