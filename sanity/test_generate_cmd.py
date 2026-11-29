@@ -115,7 +115,7 @@ CONFIG_TRTEXEC=/opt/trt/trtexec
 GEN_SCRIPT_PATH={q(str(self.directory / 'run_encode.sh'))}
 TASK_CONF_PATH={q(str(self.directory / 'run_encode.conf'))}
 AJI_ENCODE_BIN={q(str(self.encoder))}
-INPUT_VIDEOS=({q(str(self.directory / 'in.mkv'))}); SOURCE_WIDTHS=(1920); SOURCE_HEIGHTS=(1080)
+INPUT_VIDEOS=({q(str(self.directory / 'in.mkv'))})
 OUTPUT_VIDEOS=({q(str(self.directory / 'out.mkv'))})
 IS_CLIP=0
 {settings}

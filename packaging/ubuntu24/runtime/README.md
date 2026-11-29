@@ -114,5 +114,4 @@ different GPU/TensorRT environments.
 
 Run `sha256sum -c SHA256SUMS` to verify all extracted files.
 
-APISR is available in `generate_cmd.sh` or with `--slot 2005`; the generator
-requires even input width and height for it.
+Select APISR in `generate_cmd.sh` or pass `--slot 2005`.

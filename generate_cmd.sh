@@ -59,8 +59,6 @@ NVENC_FIX_SO="/opt/libnvenc_fix.so"
 INPUT_VIDEO=""
 INPUT_VIDEOS=()
 OUTPUT_VIDEOS=()
-SOURCE_WIDTHS=()
-SOURCE_HEIGHTS=()
 OUTPUT_VIDEO=""
 # The packaged runtime and a source install share one conf and model layout:
 # <model dir>/<model name>.onnx and <model dir>/rife/rife_v<ver>.onnx.
@@ -81,7 +79,6 @@ RUNTIME_PROFILE="Performance"
 SLOT_CHAIN_LINES=""
 CUSTOM_MODEL=""
 IS_4X_MODEL=0
-REQUIRES_EVEN_SIZE=0
 NATIVE_OFF=0
 UPSCALE_ENABLED=1
 SRC_WIDTH=1920
@@ -292,17 +289,11 @@ select_input_video() {
     fi
 
     echo -e "${GREEN}✔ 已选择 ${#INPUT_VIDEOS[@]} 个视频，将按以下顺序串行处理，共用后续处理参数。${NC}"
-    SOURCE_WIDTHS=()
-    SOURCE_HEIGHTS=()
     for INPUT_VIDEO in "${INPUT_VIDEOS[@]}"; do
         printf '\n输入视频: %s\n' "$INPUT_VIDEO"
         probe_input_video
-        SOURCE_WIDTHS+=("$SRC_WIDTH")
-        SOURCE_HEIGHTS+=("$SRC_HEIGHT")
     done
     INPUT_VIDEO=${INPUT_VIDEOS[0]}
-    SRC_WIDTH=${SOURCE_WIDTHS[0]}
-    SRC_HEIGHT=${SOURCE_HEIGHTS[0]}
 }
 
 probe_input_video() {
@@ -506,7 +497,6 @@ reset_profile_state() {
     RIFE_SCD_THRESHOLD="0.150"
     CUSTOM_MODEL=""
     IS_4X_MODEL=0
-    REQUIRES_EVEN_SIZE=0
 }
 
 # Models in the model directory that no packaged or built-in slot uses.
@@ -559,7 +549,7 @@ select_processing_profile() {
     echo -e "  ${BOLD}5)${NC} Sharp Performance             - 锐化性能超分 (Slot 2002)"
     echo -e "  ${BOLD}6)${NC} SD Compact                    - SD 素材超分 (Slot 2003)"
     echo -e "  ${BOLD}7)${NC} RealESRGAN AnimeVideo-v3 (4x) - 原生 4x 动漫视频超分 (Slot 2004)"
-    echo -e "  ${BOLD}8)${NC} APISR 2x RRDB GAN             - 2x 动漫超分，需偶数宽高 (Slot 2005)"
+    echo -e "  ${BOLD}8)${NC} APISR 2x RRDB GAN             - 2x 动漫超分 (Slot 2005)"
     echo -e "  ${BOLD}9)${NC} Real-ESRGAN x4plus Anime 6B   - 原生 4x 动漫超分 (Slot 2006)"
     echo -e "  ${BOLD}10)${NC} RIFE v4.25 2x                - 仅插帧 (Slot 2025)"
     echo -e "  ${BOLD}11)${NC} RIFE v4.26 2x                - 仅插帧 (Slot 2026)"
@@ -581,7 +571,7 @@ select_processing_profile() {
             5) RUNTIME_SLOT=2002; RUNTIME_PROFILE="Sharp Performance" ;;
             6) RUNTIME_SLOT=2003; RUNTIME_PROFILE="SD Compact" ;;
             7) RUNTIME_SLOT=2004; RUNTIME_PROFILE="RealESRGAN AnimeVideo-v3 (4x)"; IS_4X_MODEL=1 ;;
-            8) RUNTIME_SLOT=2005; RUNTIME_PROFILE="APISR 2x RRDB GAN"; REQUIRES_EVEN_SIZE=1 ;;
+            8) RUNTIME_SLOT=2005; RUNTIME_PROFILE="APISR 2x RRDB GAN" ;;
             9) RUNTIME_SLOT=2006; RUNTIME_PROFILE="Real-ESRGAN x4plus Anime 6B (4x)"; IS_4X_MODEL=1 ;;
             10) RUNTIME_SLOT=2025; RUNTIME_PROFILE="RIFE v4.25 2x only" ;;
             11) RUNTIME_SLOT=2026; RUNTIME_PROFILE="RIFE v4.26 2x only" ;;
@@ -610,9 +600,6 @@ select_processing_profile() {
             printf '%s\n' "$SLOT_CHAIN_LINES" | grep -Eqi '^chain_[0-9]+_model_[0-9]+_name=.' || UPSCALE_ENABLED=0
             describe_slot_rife
         fi
-        if [ "$REQUIRES_EVEN_SIZE" -eq 1 ] && ! check_even_sizes; then
-            continue
-        fi
         break
     done
 
@@ -623,17 +610,6 @@ select_processing_profile() {
         EXTRA_FLAGS+=("--pipeline-depth" "2")
     fi
     echo ""
-}
-
-check_even_sizes() {
-    local i
-    for i in "${!INPUT_VIDEOS[@]}"; do
-        if (( SOURCE_WIDTHS[i] % 2 != 0 || SOURCE_HEIGHTS[i] % 2 != 0 )); then
-            printf '%b该方案要求源视频宽高均为偶数: %s (%sx%s)%b\n' "$RED" \
-                "${INPUT_VIDEOS[$i]}" "${SOURCE_WIDTHS[$i]}" "${SOURCE_HEIGHTS[$i]}" "$NC"
-            return 1
-        fi
-    done
 }
 
 # RIFE settings of the selected slot's chains, for the summary and file name.
