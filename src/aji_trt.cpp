@@ -1,23 +1,17 @@
 /*
  * aji_trt — TensorRT backend for the aji C ABI (see include/aji.h).
+ * Also built as aji_trtrtx (AJI_TRTRTX, TensorRT for RTX): the engine
+ * plumbing differences live in core/trt_engine.
  *
  * Conf mode executes animejanai.conf chains: per-model Catmull-Rom resize
  * steps + 2x model steps, all on fp16 NCHW RGB ping-pong buffers, with
  * static per-resolution engines built on first use via trtexec (cache key
  * compatible with the Python pipeline: {onnx}.{crc32(settings)}.trt-{ver}
- * .gpu-{name-smN}.engine).
+ * .gpu-{name-smN}.engine, plus stale-engine cleanup).
  *
  * Context model: all CUDA work happens with the caller's CUcontext pushed
  * current; the CUDA runtime binds to the current driver context.
  */
-
-#include "engine_cache.h"
-
-using aji_cache::DEFAULT_TRT_ENGINE_SETTINGS;
-using aji_cache::crc32_z;
-using aji_cache::engine_path_for;
-using aji_cache::short_engine_path_for;
-using aji_cache::engine_suffix;
 
 #include <algorithm>
 #include <atomic>
@@ -29,6 +23,7 @@ using aji_cache::engine_suffix;
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <map>
 #include <memory>
 #include <set>
 #include <string>
@@ -51,168 +46,65 @@ using aji_cache::engine_suffix;
 #include <NvInfer.h>
 
 #include "aji.h"
+#include "aji_cuda_init.h"
 #include "aji_conf.h"
+#include "frame_graph.h"
 #include "kernels.h"
+#include "onnx_shape.h"
+#include "core/fileio.h"
+#include "core/trt_engine.h"
+#include "native/executor.h"
+#include "native/framenet.h"
+#include "native/guard.h"
+#include "native/lower.h"
+#include "native/onnx_graph.h"
+#include "native/rife.h"
+#include "native/vidnet.h"
+#include "native/temporal_workspace.h"
 
 namespace fs = std::filesystem;
 
 namespace {
 
-#ifdef _WIN32
-std::wstring widen_utf8(const std::string &s)
-{
-    int n = MultiByteToWideChar(CP_UTF8, 0, s.c_str(), -1, nullptr, 0);
-    if (n <= 0)
-        return std::wstring();
-    std::wstring w((size_t)n - 1, L'\0');
-    MultiByteToWideChar(CP_UTF8, 0, s.c_str(), -1, w.data(), n);
-    return w;
-}
+// TRT 11: strongly-typed is the default (--stronglyTyped is a no-op), and sanitize_settings_trt11
+// strips --inputIOFormats/--outputIOFormats/--tacticSources anyway (types come from the network;
+// the cuDNN/cuBLAS tactic sources are gone). So the only flags worth carrying are the builder
+// optimization level, the build shape profile, and skip-inference (we do the inference ourselves).
+const char *DEFAULT_TRT_ENGINE_SETTINGS =
+    "--builderOptimizationLevel=5 --optShapes=input:%video_resolution% "
+    "--skipInference";
 
-std::wstring win_long_path(const std::string &path)
-{
-    std::wstring w = widen_utf8(path);
-    if (w.empty() || w.rfind(L"\\\\?\\", 0) == 0 ||
-        w.rfind(L"\\\\.\\", 0) == 0)
-        return w;
+using ajicore::BuildSpec;
+using ajicore::CtxGuard;
+using ajicore::CudaPtr;
+using ajicore::ModelEngine;
+using ajicore::engine_path_for;
+using ajicore::file_exists;
+using ajicore::file_size;
+using ajicore::parse_shape_wh;
+using ajicore::read_file_bytes;
+using ajicore::remove_file;
+using ajicore::run_build_spec;
+using ajicore::shapes_label;
+using ajicore::short_engine_path_for;
+using Logger = ajicore::TrtLogger;
 
-    DWORD need = GetFullPathNameW(w.c_str(), 0, nullptr, nullptr);
-    if (need > 0) {
-        std::vector<wchar_t> full(need);
-        DWORD n = GetFullPathNameW(w.c_str(), need, full.data(), nullptr);
-        if (n > 0 && n < need)
-            w.assign(full.data(), n);
-    }
-
-    if (w.rfind(L"\\\\", 0) == 0)
-        return L"\\\\?\\UNC" + w.substr(1);
-    if (w.size() >= 2 && w[1] == L':')
-        return L"\\\\?\\" + w;
-    return w;
-}
-
-bool file_exists(const std::string &path)
-{
-    DWORD attrs = GetFileAttributesW(win_long_path(path).c_str());
-    return attrs != INVALID_FILE_ATTRIBUTES &&
-           !(attrs & FILE_ATTRIBUTE_DIRECTORY);
-}
-
-void remove_file(const std::string &path)
-{
-    DeleteFileW(win_long_path(path).c_str());
-}
-
-bool read_file_bytes(const std::string &path, std::vector<char> *out)
-{
-    HANDLE h = CreateFileW(win_long_path(path).c_str(), GENERIC_READ,
-                           FILE_SHARE_READ, nullptr, OPEN_EXISTING,
-                           FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (h == INVALID_HANDLE_VALUE)
-        return false;
-    LARGE_INTEGER size = {};
-    if (!GetFileSizeEx(h, &size) || size.QuadPart < 0 ||
-        size.QuadPart > SIZE_MAX) {
-        CloseHandle(h);
-        return false;
-    }
-    out->resize((size_t)size.QuadPart);
-    char *dst = out->data();
-    size_t left = out->size();
-    while (left > 0) {
-        DWORD chunk = (DWORD)std::min<size_t>(left, 1u << 30);
-        DWORD got = 0;
-        if (!ReadFile(h, dst, chunk, &got, nullptr) || got == 0) {
-            CloseHandle(h);
-            return false;
-        }
-        dst += got;
-        left -= got;
-    }
-    CloseHandle(h);
-    return true;
-}
-
-void append_file_text(const std::string &path, const std::string &text)
-{
-    HANDLE h = CreateFileW(win_long_path(path).c_str(), FILE_APPEND_DATA,
-                           FILE_SHARE_READ, nullptr, OPEN_ALWAYS,
-                           FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (h == INVALID_HANDLE_VALUE)
-        return;
-    DWORD written = 0;
-    WriteFile(h, text.data(), (DWORD)text.size(), &written, nullptr);
-    CloseHandle(h);
-}
-#else
-bool file_exists(const std::string &path)
-{
-    std::error_code ec;
-    return fs::is_regular_file(path, ec);
-}
-
-void remove_file(const std::string &path)
-{
-    std::error_code ec;
-    fs::remove(path, ec);
-}
-
-bool read_file_bytes(const std::string &path, std::vector<char> *out)
-{
-    std::ifstream f(path, std::ios::binary);
-    if (!f)
-        return false;
-    out->assign(std::istreambuf_iterator<char>(f),
-                std::istreambuf_iterator<char>());
-    return true;
-}
-
-void append_file_text(const std::string &path, const std::string &text)
-{
-    if (FILE *f = fopen(path.c_str(), "a")) {
-        fwrite(text.data(), 1, text.size(), f);
-        fclose(f);
-    }
-}
-#endif
-
-class Logger : public nvinfer1::ILogger {
-public:
-    aji_log_fn fn = nullptr;
-    void *opaque = nullptr;
-    void log(Severity sev, const char *msg) noexcept override {
-        if (fn)
-            fn(opaque, (int)sev, msg);
-        else if (sev <= Severity::kWARNING)
-            fprintf(stderr, "[aji-trt] %s\n", msg);
-    }
-};
-
-struct CtxGuard {
-    CUcontext ctx;
-    bool ok;
-    explicit CtxGuard(CUcontext c) : ctx(c), ok(cuCtxPushCurrent(c) == CUDA_SUCCESS) {}
-    ~CtxGuard() {
-        if (ok) {
-            CUcontext dummy;
-            cuCtxPopCurrent(&dummy);
-        }
-    }
-};
-
-struct ModelEngine {
-    std::unique_ptr<nvinfer1::ICudaEngine> engine;
-    std::unique_ptr<nvinfer1::IExecutionContext> exec;
-    const char *in_name = nullptr;
-    const char *out_name = nullptr;
-    int in_w = 0, in_h = 0, out_w = 0, out_h = 0;
-};
 
 struct Step {
-    enum Kind { RESIZE, MODEL } kind;
+    enum Kind { RESIZE, MODEL, TEMPORAL, NATIVE } kind;
     int out_w, out_h;
-    int engine_idx;             // MODEL
+    int engine_idx;             // MODEL, TEMPORAL: engines[] (TEMPORAL on native kernels: -1); NATIVE: natives[]
     aji_plan *plan = nullptr;   // RESIZE
+};
+
+// A model lowered for the native kernels, or why it can't be; for models the lowering refuses,
+// whether the image models (native/imgnet.h) refused it whatever the frame size.
+struct NativePlan {
+    bool ok = false;
+    std::string why;
+    ajinative::Plan plan;
+    bool img_refused = false;
+    std::string img_why;
 };
 
 } // namespace
@@ -221,6 +113,12 @@ struct aji_ctx {
     Logger logger;
     CUcontext cu_ctx = nullptr;
     bool owns_primary = false;
+    // The device cu_ctx lives on, which need not be device 0 (mpv adopts
+    // the hwdec device, i.e. the Vulkan VO's GPU). cuda_dev is the runtime
+    // API ordinal: it names engines and is trtexec's --device.
+    CUdevice cu_dev = 0;
+    int cuda_dev = 0;
+    std::string gpu_name;   // cu_dev's name, for the "GPU:" line of the log
 
     std::unique_ptr<nvinfer1::IRuntime> runtime;
 
@@ -229,7 +127,11 @@ struct aji_ctx {
     std::string conf_path, model_dir, trtexec, trtexec_env, rife_model_dir;
     AjiConf conf;
     int slot = 1;
+    ajinative::SpanPrecision span_precision = ajinative::SpanPrecision::Default;  // configured slot
+    bool engines_cleaned = false;
     std::vector<ModelEngine> engines;
+    std::vector<std::unique_ptr<ajinative::FrameNet>> natives;  // NATIVE steps
+    std::map<std::string, NativePlan> native_plans;              // by ONNX path
     std::vector<Step> steps;
     bool active = false;
     int in_w = 0, in_h = 0, out_w = 0, out_h = 0;
@@ -240,26 +142,31 @@ struct aji_ctx {
     ModelEngine direct;
     int scale = 0;
     int max_w = 0, max_h = 0;
-    std::string direct_rife_model;
-    int direct_rife_num = 1, direct_rife_den = 1;
-    bool direct_rife_before = true;
-    double direct_rife_scd_threshold = 0.150;
 
     void *buf[2] = {nullptr, nullptr};
-    size_t buf_bytes = 0;
+    size_t buf_bytes[2] = {};
 
     // Background engine builds (async_build): one trtexec at a time on a
-    // worker thread that touches no ctx state beyond these atomics. The
-    // caller thread owns build_epath/failed_builds (written only while no
+    // worker thread that touches no ctx state beyond build's atomics. The
+    // caller thread owns build.epath/failed_builds (written only while no
     // worker is running / in aji_poll).
     bool async_build = false;
-    std::thread build_thread;
-    std::atomic<bool> build_running{false};
-    std::atomic<int> build_done_flag{0};
-    std::atomic<bool> build_ok{false};
-    std::atomic<intptr_t> build_child{0};
-    std::string build_epath;
+    bool check_engines_only = false;
+    ajicore::AsyncBuild build;
     std::set<std::string> failed_builds;
+#ifdef AJI_TRTRTX
+    // engines built by this context: one that then fails to load is an
+    // error, not a stale cache entry to rebuild (which would loop)
+    std::set<std::string> built_engines;
+    // async: engines warmed up on the worker this session (built or
+    // warm-only jobs), so their caller-thread load is cheap
+    std::set<std::string> warmed;
+    bool build_warm_only = false;   // the running AsyncBuild job's kind
+    // failures already reported as an error (for the dispatcher's
+    // TensorRT fallback); if it comes back anyway (no fallback possible),
+    // the next configure degrades to passthrough as aji_trt does
+    std::set<std::string> reported_failures;
+#endif
 
     // resampling plans: per-step resize plans live in steps[]; pre/post are
     // (re)built lazily per frame key since siting arrives with frames
@@ -279,6 +186,17 @@ struct aji_ctx {
     aji_plan *pr_pre_plan = nullptr, *pr_post_plan = nullptr;
     int pr_pre_key[4] = {0}, pr_post_key[4] = {0};
 
+    // aji_resize_frame (aji_encode's final resize): any size to any size,
+    // with its own plans and RGB buffers, apart from the chain's.
+    aji_plan *fr_pre_plan = nullptr, *fr_resize_plan = nullptr,
+             *fr_post_plan = nullptr;
+    int fr_pre_key[4] = {0}, fr_resize_key[4] = {0}, fr_post_key[4] = {0};
+    void *fr_buf[2] = {nullptr, nullptr};
+    size_t fr_buf_bytes[2] = {0, 0};
+
+    // aji_frame_diff: device accumulator + pinned readback
+    void *fd_acc = nullptr, *fd_host = nullptr;
+
     // RIFE (phase 1.5): interpolation between already-upscaled frames,
     // replicating animejanai_core's pad/crop + rife_cuda.py's bilinear 709
     // conversions + the vsmlrt v1 11-channel model input. Geometry state
@@ -290,6 +208,7 @@ struct aji_ctx {
                                      // upscale models (else: after, the default)
         int num = 1, den = 1;
         double scd_threshold = 0.150;
+        bool scene_detect_enhanced = false;
         ModelEngine engine;
         int w = 0, h = 0;            // unpadded; chain output dims, or the
                                      // source dims when before_upscale
@@ -302,15 +221,34 @@ struct aji_ctx {
         void *in_tensor = nullptr;   // 11 * pw*ph fp16
         void *out_tensor = nullptr;  // 3 * pw*ph fp16
         float *scd = nullptr;        // device diff accumulator
+        std::shared_ptr<ajinative::Rife> native;  // native kernels in place of the engine
+        // aji_infer_rife_ids: the caller's ids of the frames in_tensor's planes (and the native
+        // features) hold, for the format and range they were converted with; -1: none
+        int64_t id_a = -1, id_b = -1;
+        int id_fmt = 0, id_range = -1;
     } rife;
 
-    // CUDA graph replay of the whole chain (pre -> steps -> post). The
-    // captured graph bakes device pointers, so frames are staged through
-    // stable buffers and the per-frame plane copies stay outside the graph.
-    // graph_ok latches false on the first capture/launch failure.
-    bool graph_ok = true;
-    cudaGraphExec_t graph_exec = nullptr;
-    int graph_key[9] = {0};
+    struct FrameNode {
+        cudaGraphNode_t node{};
+        cudaKernelNodeParams params{};
+        ajigraph::PlaneKernel kernel{};
+        ajigraph::KernelArgs args{};
+    };
+    struct FrameGraph {
+        cudaGraph_t source = nullptr;
+        cudaGraphExec_t exec = nullptr;
+        std::vector<FrameNode> nodes;
+        void clear() {
+            if (exec) cudaGraphExecDestroy(exec);
+            if (source) cudaGraphDestroy(source);
+            exec = nullptr;
+            source = nullptr;
+            nodes.clear();
+        }
+    } frame_graph;
+    ajigraph::FrameKey graph_key{};
+    bool graphs_enabled = true, update_ok = true, staged_ok = true;
+    cudaGraphExec_t staged_exec = nullptr;
     void *stage_in = nullptr, *stage_out = nullptr;
     size_t stage_in_bytes = 0, stage_out_bytes = 0;
 
@@ -321,6 +259,56 @@ struct aji_ctx {
     // synchronizes its previous recording first, which never blocks in
     // practice (callers queue 2-4 frames, the ring holds 8).
     static constexpr int TICK_RING = 8;
+
+    // Temporal (multi-frame) model steps, one stage per temporal model. Each
+    // stage keeps a history ring of frames at its step's input resolution:
+    // stage 0's ring is filled by aji_ingest (which runs the steps before it
+    // once per source frame), stage i+1's by running stage i (and the steps
+    // between the two) once per frame, on demand. aji_infer_seq gathers the
+    // last stage's 2r+1 window into the padded model input, runs the model,
+    // crops, and runs the steps after it.
+    struct TemporalStage {
+        int t = 1, r = 0;
+        size_t step_idx = 0;         // index of the TEMPORAL step in steps[]
+        int w = 0, h = 0;            // ring frame dims (step input)
+        int pw = 0, ph = 0;          // model input dims, padded
+        int ow = 0, oh = 0;          // step output dims, cropped
+        int pow = 0, poh = 0;        // model output dims
+        float threshold = 0.0f;
+        int nslots = 0;
+        void *ring = nullptr;        // nslots * 3*w*h fp16
+        float *diff = nullptr;       // per slot: rgb diff vs seq-1
+        std::vector<int64_t> seq;    // per slot, -1 = empty
+        std::vector<uint64_t> gen;   // per slot: which store put the frame there (never reused)
+        std::vector<int> matrix, range;
+        void *in_tensor = nullptr;   // one padded RGB frame with sel, a full window otherwise
+        void *out_tensor = nullptr;  // 3 * pow*poh fp16
+        std::shared_ptr<ajinative::VidNet> native;  // native kernels in place of the engine
+        // native models that keep per-frame work (TemporalFix's encoder): the gen of the frame
+        // in each of its cache entries (0 = none), and the window's entries on the device
+        std::vector<uint64_t> cgen;
+        int *sel = nullptr;
+        uint64_t runs = 0;           // model runs (AJI_TEMPORAL_STATS)
+    };
+    struct {
+        bool enabled = false;
+        int r = 0;                   // total radius: the sum over stages
+        uint64_t ingests = 0;        // AJI_TEMPORAL_STATS
+        uint64_t encodes = 0;        // AJI_TEMPORAL_STATS: frames a native cache encoded
+        uint64_t gen_next = 1;       // the next ring store's gen
+        std::vector<TemporalStage> st;
+    } temporal;
+
+    // ONNX input frame counts, keyed by path, valid while size/mtime match
+    struct OnnxFrames {
+        long long size = -1;
+        int64_t mtime = 0;
+        int frames = 1;
+        bool rank5 = false;
+        int elem_type = 0;
+        bool dynamic_input = false;
+    };
+    std::map<std::string, OnnxFrames> onnx_frames;
     cudaEvent_t tick_ev[TICK_RING] = {};
     uint64_t tick_next = 1;
     uint64_t tick_completed = 0;
@@ -353,244 +341,35 @@ aji_csp make_csp(const aji_frame *f)
     return aji_make_csp(f->format, f->matrix, f->range);
 }
 
-
-// Human-readable build resolution from the trtexec shape flags: the WxH of
-// --optShapes for static engines, or "minWxH-maxWxH" when min/max differ
-// (dynamic engines from custom trt_engine_settings).
-std::string shapes_label(const std::string &settings)
+// Both engine directories: the models' and RIFE's (its own folder when
+// rife_model_dir is set), with the same rules.
+void clean_stale_engines(aji_ctx *c)
 {
-    auto dims = [&](const char *key) -> std::string {
-        size_t p = settings.find(key);
-        if (p == std::string::npos)
-            return "";
-        p = settings.find(':', p);  // --xxxShapes=input:NxCxHxW
-        if (p == std::string::npos)
-            return "";
-        long v[8];
-        int n = 0;
-        size_t i = p + 1;
-        while (n < 8 && i < settings.size() &&
-               isdigit((unsigned char)settings[i])) {
-            v[n++] = strtol(settings.c_str() + i, nullptr, 10);
-            while (i < settings.size() && isdigit((unsigned char)settings[i]))
-                i++;
-            if (i < settings.size() && settings[i] == 'x')
-                i++;
-        }
-        if (n < 2)
-            return "";
-        return std::to_string(v[n - 1]) + "x" + std::to_string(v[n - 2]);
-    };
-    const std::string mn = dims("--minShapes");
-    const std::string mx = dims("--maxShapes");
-    const std::string op = dims("--optShapes");
-    if (!mn.empty() && !mx.empty() && mn != mx)
-        return mn + "-" + mx;
-    if (!op.empty())
-        return op;
-    return !mx.empty() ? mx : mn;
+    std::vector<std::string> removed;
+    ajicore::clean_stale_engines(c->model_dir, c->cuda_dev, &removed);
+    if (!c->rife_model_dir.empty() && c->rife_model_dir != c->model_dir)
+        ajicore::clean_stale_engines(c->rife_model_dir, c->cuda_dev, &removed);
+    for (const std::string &name : removed) {
+        c->log_steps.push_back(
+            "Removed stale " AJI_TRT_PRODUCT " engine (different GPU or "
+            AJI_TRT_PRODUCT " version): " + name);
+        c->verbose("removed stale engine %s", name.c_str());
+    }
 }
-
-// Parse the W,H of a trtexec shape flag (--minShapes/--optShapes/--maxShapes,
-// format input:NxCxHxW) out of `settings`. Returns true + fills w/h when the
-// flag is present. Mirrors shapes_label's digit walk.
-bool parse_shape_wh(const std::string &settings, const char *key, int *w, int *h)
-{
-    size_t p = settings.find(key);
-    if (p == std::string::npos)
-        return false;
-    p = settings.find(':', p);
-    if (p == std::string::npos)
-        return false;
-    long v[8];
-    int n = 0;
-    size_t i = p + 1;
-    while (n < 8 && i < settings.size() &&
-           isdigit((unsigned char)settings[i])) {
-        v[n++] = strtol(settings.c_str() + i, nullptr, 10);
-        while (i < settings.size() && isdigit((unsigned char)settings[i]))
-            i++;
-        if (i < settings.size() && settings[i] == 'x')
-            i++;
-    }
-    if (n < 2)
-        return false;
-    *w = (int)v[n - 1];  // ...HxW
-    *h = (int)v[n - 2];
-    return true;
-}
-
-// Everything a build needs, with no aji_ctx references, so it can run on a
-// background thread.
-struct BuildSpec {
-    std::string cmdline;      // "trtexec" --onnx=... --saveEngine=...
-    std::string env_prefix;   // POSIX only, e.g. "LD_LIBRARY_PATH=..."
-    std::string engine_path;
-    std::string log_path;     // trtexec output, kept for diagnostics
-    std::string name;
-    std::string res;          // shapes_label() of the build settings
-};
-
-// Run the build subprocess with no console window (win32) and its output
-// captured to spec.log_path. The child handle/pid is published to *child
-// while running so a teardown can stop it. Returns the exit code.
-int run_build_process(const BuildSpec &spec, std::atomic<intptr_t> *child)
-{
-#ifdef _WIN32
-    SECURITY_ATTRIBUTES sa = {sizeof(sa), nullptr, TRUE};
-    HANDLE log = CreateFileW(win_long_path(spec.log_path).c_str(), GENERIC_WRITE,
-                             FILE_SHARE_READ, &sa, CREATE_ALWAYS,
-                             FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (log == INVALID_HANDLE_VALUE)
-        return -1;
-    STARTUPINFOW si = {};
-    si.cb = sizeof(si);
-    si.dwFlags = STARTF_USESTDHANDLES;
-    si.hStdOutput = log;
-    si.hStdError = log;
-    PROCESS_INFORMATION pi = {};
-    // The command line carries UTF-8 paths (model dir, engine, timing cache).
-    // CreateProcessA reinterprets those bytes through the process ANSI code
-    // page, handing trtexec a mangled path on any install whose path is not
-    // representable there. Widen and spawn wide, so the child gets the real
-    // path whatever the system locale is.
-    std::wstring cmd = widen_utf8(spec.cmdline);  // CreateProcess may modify it
-    BOOL ok = CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, TRUE,
-                             CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi);
-    if (log != INVALID_HANDLE_VALUE)
-        CloseHandle(log);
-    if (!ok)
-        return -1;
-    CloseHandle(pi.hThread);
-    child->store((intptr_t)pi.hProcess);
-    WaitForSingleObject(pi.hProcess, INFINITE);
-    DWORD code = 1;
-    GetExitCodeProcess(pi.hProcess, &code);
-    child->store(0);
-    CloseHandle(pi.hProcess);
-    return (int)code;
-#else
-    std::string full = (spec.env_prefix.empty() ? "" : spec.env_prefix + " ") +
-                       spec.cmdline + " >\"" + spec.log_path + "\" 2>&1";
-    pid_t pid = fork();
-    if (pid < 0)
-        return -1;
-    if (pid == 0) {
-        execl("/bin/sh", "sh", "-c", full.c_str(), (char *)nullptr);
-        _exit(127);
-    }
-    child->store((intptr_t)pid);
-    int status = 0;
-    while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {
-    }
-    child->store(0);
-    return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
-#endif
-}
-
-// Run a build to completion; on failure remove the half-written engine and
-// append the exit code to the build log (crash/kill diagnosis). Thread-safe
-// (touches no ctx state).
-bool run_build_spec(const BuildSpec &spec, std::atomic<intptr_t> *child)
-{
-    int rc = run_build_process(spec, child);
-    if (rc != 0 || !file_exists(spec.engine_path)) {
-        remove_file(spec.engine_path);
-        char msg[96];
-        snprintf(msg, sizeof(msg),
-                 "\n[aji] build process exit code: %d (0x%x)\n", rc,
-                 (unsigned)rc);
-        append_file_text(spec.log_path, msg);
-        return false;
-    }
-    return true;
-}
-
-#if NV_TENSORRT_MAJOR >= 11
-// trtexec 11 dropped the weak-typing era flags; user confs migrated
-// from 3.3.x may still carry them. Strip from the command line only -
-// the engine-name CRC keeps hashing the original settings string.
-std::string sanitize_settings_trt11(std::string s)
-{
-    static const char *dropped[] = {"--fp16", "--bf16", "--int8", "--best",
-                                    "--buildOnly"};
-    for (const char *flag : dropped) {
-        size_t pos = 0;
-        while ((pos = s.find(flag, pos)) != std::string::npos) {
-            size_t end = pos + strlen(flag);
-            // only whole flags (--fp16 but not --fp16something)
-            if (end < s.size() && s[end] != ' ') {
-                pos = end;
-                continue;
-            }
-            while (end < s.size() && s[end] == ' ')
-                end++;
-            s.erase(pos, end - pos);
-        }
-    }
-    // typed IO formats are weak-typing flags: types now come from the
-    // network, and the fp16:/fp32: value prefixes no longer parse
-    // the cuDNN/cuBLAS tactic-source enum values are gone too (their
-    // tactics were already removed during 10.x)
-    static const char *dropped_kv[] = {"--inputIOFormats=",
-                                       "--outputIOFormats=",
-                                       "--tacticSources="};
-    for (const char *flag : dropped_kv) {
-        size_t pos;
-        while ((pos = s.find(flag)) != std::string::npos) {
-            size_t end = s.find(' ', pos);
-            end = end == std::string::npos ? s.size() : end + 1;
-            s.erase(pos, end - pos);
-        }
-    }
-    // --workspace=N became --memPoolSize=workspace:NM
-    size_t pos = s.find("--workspace=");
-    if (pos != std::string::npos) {
-        size_t vs = pos + strlen("--workspace=");
-        size_t ve = s.find(' ', vs);
-        std::string val = s.substr(vs, ve == std::string::npos ? ve
-                                                               : ve - vs);
-        s.replace(pos, (ve == std::string::npos ? s.size() : ve) - pos,
-                  "--memPoolSize=workspace:" + val + "M");
-    }
-    return s;
-}
-#endif
 
 bool make_build_spec(aji_ctx *c, const std::string &onnx_name,
                      const std::string &settings,
                      const std::string &engine_path, const std::string *dir,
                      BuildSpec *spec)
 {
-    const std::string onnx_path =
-        (fs::path(dir ? *dir : c->model_dir) / (onnx_name + ".onnx")).string();
-    if (!file_exists(onnx_path)) {
-        c->set_error("model not found: %s", onnx_path.c_str());
+    std::string err;
+    if (!ajicore::make_build_spec(c->trtexec, c->trtexec_env,
+                                  dir ? *dir : c->model_dir, onnx_name,
+                                  settings, engine_path, c->cuda_dev, spec,
+                                  &err)) {
+        c->set_error("%s", err.c_str());
         return false;
     }
-    // Persistent per-model timing cache: tactic timings get reused across
-    // builds (other resolutions, rebuilds), which speeds builds up and is
-    // NVIDIA's mitigation for timing noise when the GPU isn't idle - our
-    // background builds run alongside playback. Appended to the command
-    // line only: the settings string feeds the engine filename CRC and
-    // must stay Python-compatible.
-    const std::string tcache =
-        (fs::path(dir ? *dir : c->model_dir) / (onnx_name + ".timing.cache"))
-            .string();
-#if NV_TENSORRT_MAJOR >= 11
-    const std::string cmd_settings = sanitize_settings_trt11(settings);
-#else
-    const std::string &cmd_settings = settings;
-#endif
-    spec->cmdline = "\"" + c->trtexec + "\" --onnx=\"" + onnx_path +
-                    "\" --saveEngine=\"" + engine_path + "\" " +
-                    cmd_settings +
-                    " --timingCacheFile=\"" + tcache + "\"";
-    spec->env_prefix = c->trtexec_env;
-    spec->engine_path = engine_path;
-    spec->log_path = engine_path + ".build.log";
-    spec->name = onnx_name;
-    spec->res = shapes_label(settings);
     return true;
 }
 
@@ -602,63 +381,49 @@ bool build_engine(aji_ctx *c, const std::string &onnx_name,
     if (!make_build_spec(c, onnx_name, settings, engine_path, dir, &spec))
         return false;
     c->verbose("building engine: %s", spec.cmdline.c_str());
-    c->log_steps.push_back("Building TensorRT engine for " + onnx_name +
+    c->log_steps.push_back("Building " AJI_TRT_PRODUCT " engine for " + onnx_name +
                            " for " + spec.res +
                            " (first play at this resolution)");
-    if (!run_build_spec(spec, &c->build_child)) {
+#ifdef AJI_TRTRTX
+    c->verbose("[engine-build] Starting TensorRT-RTX build for %s (%s); log: %s",
+#else
+    c->verbose("[engine-build] Starting trtexec for %s (%s); log: %s",
+#endif
+               onnx_name.c_str(), spec.res.c_str(), spec.log_path.c_str());
+    if (!run_build_spec(spec, &c->build.child)) {
+#ifdef AJI_TRTRTX
+        c->set_error("TensorRT-RTX engine build failed for %s (see %s)",
+#else
         c->set_error("trtexec failed building engine for %s (see %s)",
+#endif
                      onnx_name.c_str(), spec.log_path.c_str());
         return false;
     }
+    c->verbose("[engine-build] Completed: %s", engine_path.c_str());
+#ifdef AJI_TRTRTX
+    c->built_engines.insert(engine_path);
+#endif
     return true;
 }
 
+// rank5_t > 0: the input is [1, rank5_t, 3, H, W] (in_ch is then ignored).
+// *keep: see ajicore::load_engine.
 bool load_engine(aji_ctx *c, const std::string &engine_path, ModelEngine *me,
-                 int in_w, int in_h, int in_ch = 3)
+                 int in_w, int in_h, int in_ch = 3, int rank5_t = 0,
+                 bool *keep = nullptr)
 {
-    std::vector<char> blob;
-    if (!read_file_bytes(engine_path, &blob)) {
-        c->set_error("cannot open engine: %s", engine_path.c_str());
+    std::string err;
+    if (!ajicore::load_engine(c->runtime.get(), engine_path, me, in_w, in_h,
+                              in_ch, rank5_t, &err, keep)) {
+        c->set_error("%s", err.c_str());
         return false;
     }
-    me->engine.reset(c->runtime->deserializeCudaEngine(blob.data(), blob.size()));
-    if (!me->engine) {
-        c->set_error("engine deserialization failed: %s", engine_path.c_str());
-        return false;
-    }
-    for (int i = 0; i < me->engine->getNbIOTensors(); i++) {
-        const char *name = me->engine->getIOTensorName(i);
-        if (me->engine->getTensorIOMode(name) == nvinfer1::TensorIOMode::kINPUT)
-            me->in_name = name;
-        else
-            me->out_name = name;
-    }
-    if (!me->in_name || !me->out_name) {
-        c->set_error("engine I/O tensors not found");
-        return false;
-    }
-    me->exec.reset(me->engine->createExecutionContext());
-    if (!me->exec) {
-        c->set_error("createExecutionContext failed");
-        return false;
-    }
-    if (!me->exec->setInputShape(me->in_name,
-                                 nvinfer1::Dims4{1, in_ch, in_h, in_w})) {
-        c->set_error("engine rejects input %dx%d (%s)", in_w, in_h,
-                     engine_path.c_str());
-        return false;
-    }
-    nvinfer1::Dims od = me->exec->getTensorShape(me->out_name);
-    if (od.nbDims != 4) {
-        c->set_error("unexpected output rank from %s", engine_path.c_str());
-        return false;
-    }
-    me->in_w = in_w;
-    me->in_h = in_h;
-    me->out_w = (int)od.d[3];
-    me->out_h = (int)od.d[2];
+    if (me->in_fp32 || me->out_fp32)
+        c->verbose("%s: fp32 model I/O, cast to/from the fp16 chain",
+                   engine_path.c_str());
     return true;
 }
+
 
 int round_even(double v)
 {
@@ -721,21 +486,38 @@ bool first_resize_target(const AjiModelConf &m, int w, int h, int *ow, int *oh)
     return cw != w || ch != h;
 }
 
-bool ensure_buffers(aji_ctx *c, size_t bytes)
+// Called with the context current and previous work drained, before its plans/buffers can change.
+void reset_chain_graphs(aji_ctx *c)
 {
-    if (bytes <= c->buf_bytes && c->buf[0] && c->buf[1])
+    c->frame_graph.clear();
+    if (c->staged_exec) cudaGraphExecDestroy(c->staged_exec);
+    c->staged_exec = nullptr;
+    if (c->stage_in) cudaFree(c->stage_in);
+    if (c->stage_out) cudaFree(c->stage_out);
+    c->stage_in = c->stage_out = nullptr;
+    c->stage_in_bytes = c->stage_out_bytes = 0;
+    c->graph_key = {};
+    c->update_ok = c->staged_ok = true;
+}
+
+bool ensure_buffers(aji_ctx *c, size_t first_bytes, size_t second_bytes)
+{
+    if (first_bytes <= c->buf_bytes[0] && second_bytes <= c->buf_bytes[1] && c->buf[0] && c->buf[1])
         return true;
     for (auto &b : c->buf) {
         cudaFree(b);
         b = nullptr;
     }
-    if (cudaMalloc(&c->buf[0], bytes) != cudaSuccess ||
-        cudaMalloc(&c->buf[1], bytes) != cudaSuccess) {
-        c->set_error("cudaMalloc(%zu) failed for chain buffers", bytes);
-        c->buf_bytes = 0;
+    if (cudaMalloc(&c->buf[0], first_bytes) != cudaSuccess ||
+        cudaMalloc(&c->buf[1], second_bytes) != cudaSuccess) {
+        cudaFree(c->buf[0]);
+        c->buf[0] = nullptr;
+        c->buf_bytes[0] = c->buf_bytes[1] = 0;
+        c->set_error("cudaMalloc failed for chain buffers (%zu and %zu bytes)", first_bytes, second_bytes);
         return false;
     }
-    c->buf_bytes = bytes;
+    c->buf_bytes[0] = first_bytes;
+    c->buf_bytes[1] = second_bytes;
     return true;
 }
 
@@ -743,23 +525,48 @@ bool ensure_buffers(aji_ctx *c, size_t bytes)
 // returns passthrough, and aji_poll() tells the caller when to reconfigure.
 void start_async_build(aji_ctx *c, const BuildSpec &spec)
 {
-    if (c->build_thread.joinable())
-        c->build_thread.join();  // already-finished worker awaiting reap
-    c->build_epath = spec.engine_path;
-    c->build_done_flag = 0;
-    c->build_ok = false;
-    c->build_running = true;
-    c->log_steps.push_back("Building TensorRT engine for " + spec.name +
+    c->log_steps.push_back("Building " AJI_TRT_PRODUCT " engine for " + spec.name +
                            " for " + spec.res +
                            " (first play at this resolution)");
     c->verbose("background engine build: %s", spec.cmdline.c_str());
-    c->build_thread = std::thread([c, spec]() {
-        bool ok = run_build_spec(spec, &c->build_child);
-        c->build_ok = ok;
-        c->build_running = false;
-        c->build_done_flag = 1;
-    });
+#ifdef AJI_TRTRTX
+    c->build_warm_only = false;
+#endif
+    c->build.start(spec);
 }
+
+#ifdef AJI_TRTRTX
+// TensorRT-RTX, async: a cached engine not yet warmed this session is
+// loaded and warmed on the worker first (after a driver update the JIT can
+// take seconds); the configure that called this plays passthrough until
+// aji_poll() fires. With warm caches the job is a fraction of a second.
+// Returns true if the caller must defer (0).
+bool defer_to_warm_up(aji_ctx *c, const std::string &name,
+                      const std::string &settings, const std::string &path)
+{
+    if (c->warmed.count(path) || c->built_engines.count(path) ||
+        file_size(path) <= 0)
+        return false;
+    const std::string line = "Preparing " AJI_TRT_PRODUCT " engine for " +
+                             name + " for " + shapes_label(settings) +
+                             " (first use this session)";
+    c->log_steps.push_back(line);
+    if (c->build.running.load())
+        return true;  // one job at a time; poll() -> reconfigure cascades
+    BuildSpec spec;
+    spec.warm_only = true;
+    spec.engine_path = path;
+    spec.log_path = path + ".warm.log";
+    spec.name = name;
+    spec.res = shapes_label(settings);
+    spec.dev = c->cuda_dev;
+    spec.cmdline = "warm-up of " + path;
+    c->verbose("background engine warm-up: %s", path.c_str());
+    c->build_warm_only = true;
+    c->build.start(spec);
+    return true;
+}
+#endif
 
 // Build-if-missing + load, with a self-healing retry: a cached engine that
 // fails to deserialize (e.g. built by a different trtexec version than the
@@ -770,10 +577,56 @@ void start_async_build(aji_ctx *c, const BuildSpec &spec)
 int ensure_engine(aji_ctx *c, const std::string &name,
                   const std::string &settings, const std::string &epath,
                   ModelEngine *me, int w, int h, int ch,
-                  const std::string *dir = nullptr)
+                  const std::string *dir = nullptr, int rank5_t = 0)
 {
+#ifdef AJI_TRTRTX
+    if (c->check_engines_only) {
+        c->set_error("AJN_ENGINE_POLICY_UNSUPPORTED: TensorRT-RTX does not support cached-only engines");
+        return -1;
+    }
+#endif
     const std::string model_dir = dir ? *dir : c->model_dir;
-    const std::string short_epath = short_engine_path_for(model_dir, name, settings);
+    const std::string short_epath =
+        short_engine_path_for(model_dir, name, settings, c->cuda_dev);
+    // A cached engine built from a different ONNX than the one under this
+    // name now (re-exported, or another model copied over it) is stale:
+    // removed, so it gets rebuilt. Returns true if it was.
+    const std::string onnx_path =
+        (fs::u8path(model_dir) / fs::u8path(name + ".onnx")).u8string();
+    auto drop_if_model_changed = [&](const std::string &path) -> bool {
+        // (cached-only checks report it in try_cached and delete nothing)
+        if (c->check_engines_only || !file_exists(path) ||
+            ajicore::engine_matches_onnx(path, onnx_path))
+            return false;
+        c->log_steps.push_back("Model " + name +
+                               " changed since its engine was built; rebuilding");
+        c->verbose("model changed since engine was built, removing: %s",
+                   path.c_str());
+        ajicore::remove_engine_files(path);
+        return true;
+    };
+    drop_if_model_changed(epath);
+    if (short_epath != epath)
+        drop_if_model_changed(short_epath);
+#ifdef AJI_TRTRTX
+    // a failure already reported (and not replaced by the TensorRT
+    // fallback): passthrough, as aji_trt does for a failed build
+    for (const std::string *p : {&epath, &short_epath}) {
+        if (c->async_build && c->failed_builds.count(*p) &&
+            c->reported_failures.count(*p)) {
+            c->log_steps.push_back(
+                "Engine FAILED for " + name + " for " + shapes_label(settings) +
+                " (see " + *p + ".build.log); playing without this chain");
+            return 0;
+        }
+    }
+    if (c->async_build) {
+        const std::string &cached_path = file_exists(epath) ? epath : short_epath;
+        if (file_exists(cached_path) &&
+            defer_to_warm_up(c, name, settings, cached_path))
+            return 0;
+    }
+#endif
 
     // Backwards compatibility: 3.5.0 and earlier cached engines used the
     // full ONNX basename in the filename. Try that legacy path first so
@@ -781,27 +634,86 @@ int ensure_engine(aji_ctx *c, const std::string &name,
     auto try_cached = [&](const std::string &path) -> int {
         if (!file_exists(path))
             return 0;
-        if (load_engine(c, path, me, w, h, ch))
+        if (file_size(path) <= 0) {
+            if (c->check_engines_only) {
+                c->set_error("AJN_ENGINE_INCOMPATIBLE: model=%s; path=%s; empty engine", name.c_str(), path.c_str());
+                return -1;
+            }
+            // an interrupted build from before builds went through a temp
+            // file: not an error, just rebuild (deserializing it would only
+            // print a TensorRT API error first)
+            c->verbose("removing incomplete cached engine: %s", path.c_str());
+            remove_file(path);
+            return -1;
+        }
+        if (c->check_engines_only &&
+            !ajicore::engine_matches_onnx(path, onnx_path)) {
+            c->set_error("AJN_ENGINE_INCOMPATIBLE: model=%s; path=%s; model "
+                         "changed since the engine was built",
+                         name.c_str(), path.c_str());
+            return -1;
+        }
+#ifdef AJI_TRTRTX
+        bool keep = false;
+        if (load_engine(c, path, me, w, h, ch, rank5_t, &keep))
             return 1;
+        if (keep || c->built_engines.count(path)) {
+            // the file is fine (context/warm-up failed) or was just built:
+            // an error to report, not a stale entry to delete and rebuild
+            if (c->async_build) {
+                c->failed_builds.insert(path);
+                c->reported_failures.insert(path);
+            }
+            return -2;  // errbuf has why
+        }
+#else
+        if (load_engine(c, path, me, w, h, ch, rank5_t))
+            return 1;
+#endif
+        if (c->check_engines_only) {
+            c->set_error("AJN_ENGINE_INCOMPATIBLE: model=%s; path=%s", name.c_str(), path.c_str());
+            return -1;
+        }
         c->verbose("cached engine unusable, rebuilding: %s", path.c_str());
         remove_file(path);
         return -1;
     };
 
     int cached = try_cached(epath);
+    int legacy_cached = cached;
     if (cached == 1)
         return 1;
+    if (cached == -2)
+        return -1;
     if (short_epath != epath) {
         cached = try_cached(short_epath);
+        if (cached < 0 && c->check_engines_only)
+            return -1;
         if (cached == 1)
             return 1;
+        if (cached == -2)
+            return -1;
     }
 
     // New builds use a short filename. This avoids MAX_PATH failures for
     // portable installs while keeping the model/settings/GPU/TRT cache key.
     const std::string &build_epath = short_epath;
+    if (c->check_engines_only) {
+        if (legacy_cached < 0) return -1;
+        c->set_error("AJN_ENGINE_MISSING: model=%s; expected=%s", name.c_str(), build_epath.c_str());
+        return -1;
+    }
     if (c->async_build) {
         if (c->failed_builds.count(build_epath)) {
+#ifdef AJI_TRTRTX
+            // an error once, so the dispatcher can fall back to TensorRT;
+            // after that (no fallback possible) the passthrough below
+            if (c->reported_failures.insert(build_epath).second) {
+                c->set_error("TensorRT-RTX engine build failed for %s (see "
+                             "%s.build.log)", name.c_str(), build_epath.c_str());
+                return -1;
+            }
+#endif
             // permanent (until reconfigure changes the cache key):
             // play passthrough instead of failing the filter
             c->log_steps.push_back(
@@ -810,10 +722,10 @@ int ensure_engine(aji_ctx *c, const std::string &name,
                 ".build.log); playing without this chain");
             return 0;
         }
-        if (c->build_running.load()) {
+        if (c->build.running.load()) {
             // one build at a time; multi-engine chains cascade through
             // repeated poll() -> reconfigure cycles
-            c->log_steps.push_back("Building TensorRT engine for " +
+            c->log_steps.push_back("Building " AJI_TRT_PRODUCT " engine for " +
                                    name + " for " +
                                    shapes_label(settings) +
                                    " (first play at this resolution)");
@@ -827,23 +739,7 @@ int ensure_engine(aji_ctx *c, const std::string &name,
     }
     if (!build_engine(c, name, settings, build_epath, dir))
         return -1;
-    return load_engine(c, build_epath, me, w, h, ch) ? 1 : -1;
-}
-
-// rife model code -> file basename: 414 -> rife_v4.14, 4141 -> _lite,
-// ensemble appends _ensemble (rife_cuda.py's mapping).
-std::string rife_model_name(int code, bool ensemble)
-{
-    std::string s = std::to_string(code);
-    if (s.size() < 2)
-        return "";
-    std::string dec = s.size() == 2 ? s.substr(1, 1) : s.substr(1, 2);
-    std::string name = "rife_v" + s.substr(0, 1) + "." + dec;
-    if (s.size() == 4 && s.back() == '1')
-        name += "_lite";
-    if (ensemble)
-        name += "_ensemble";
-    return name;
+    return load_engine(c, build_epath, me, w, h, ch, rank5_t) ? 1 : -1;
 }
 
 void rife_teardown(aji_ctx *c)
@@ -859,6 +755,7 @@ void rife_teardown(aji_ctx *c)
     cudaFree(R.scd);
     R.engine.exec.reset();
     R.engine.engine.reset();
+    R.native.reset();
     R = {};
 }
 
@@ -866,7 +763,7 @@ void rife_teardown(aji_ctx *c)
 // constant input planes. Format-dependent staging builds lazily in
 // aji_infer_rife. Requires the CUDA context to be current.
 bool setup_rife(aji_ctx *c, const AjiChainConf *chain, int w, int h,
-                double fps)
+                double fps, bool before_upscale)
 {
     auto &R = c->rife;
     R.w = w;
@@ -881,13 +778,12 @@ bool setup_rife(aji_ctx *c, const AjiChainConf *chain, int w, int h,
     R.num = chain->rife_factor_num;
     R.den = chain->rife_factor_den;
     R.scd_threshold = chain->rife_scd_threshold;
+    R.scene_detect_enhanced = chain->rife_scene_detect_enhanced;
 
     const std::string model =
-        (!c->conf_mode && !c->direct_rife_model.empty())
-            ? c->direct_rife_model
-            : rife_model_name(chain->rife_model, chain->rife_ensemble);
+        aji_rife_model_name(chain->rife_model, chain->rife_ensemble);
     if (model.empty()) {
-        c->set_error("invalid RIFE model name");
+        c->set_error("unsupported RIFE model code %d%s", chain->rife_model, chain->rife_ensemble ? " with ensemble" : "");
         return false;
     }
     char dims[64];
@@ -895,19 +791,48 @@ bool setup_rife(aji_ctx *c, const AjiChainConf *chain, int w, int h,
     // strongly-typed build from the fp16-typed rife onnx (the shipped
     // models keep the sampling-grid math fp32 in-graph); no cuDNN/cuBLAS
     const std::string settings = std::string(
-        "--stronglyTyped --builderOptimizationLevel=5 --minShapes=input:") +
-        dims + " --optShapes=input:" + dims + " --maxShapes=input:" + dims +
+        "--stronglyTyped --optShapes=input:") + dims +
         " --inputIOFormats=fp16:chw --outputIOFormats=fp16:chw"
         " --tacticSources=-CUDNN,-CUBLAS,-CUBLAS_LT --skipInference";
-    const std::string epath =
-        engine_path_for(c->rife_model_dir, model, settings);
-    int er = ensure_engine(c, model, settings, epath, &R.engine, R.pw, R.ph,
-                           11, &c->rife_model_dir);
-    if (er < 0)
-        return false;
-    if (er == 0)
-        return true;  // building in the background; chain runs without
-                      // rife until aji_poll() triggers a reconfigure
+    // Native kernels first (native=on, the default): no engine to build.
+    std::string native_line;
+    if (c->conf.native) {
+        std::string why;
+        const std::string path =
+            (fs::u8path(c->rife_model_dir) / fs::u8path(model + ".onnx")).u8string();
+        std::vector<char> bytes;
+        ajinative::OnnxGraph g;
+        if (!ajinative::device_supported(c->cuda_dev, &why)) {
+        } else if (!read_file_bytes(path, &bytes)) {
+            why = "cannot read the model";
+        } else if (ajinative::guarded(&why, [&] { return ajinative::parse_onnx(bytes.data(), bytes.size(), &g, &why); })) {
+            cudaStream_t s = nullptr;
+            if (cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking) == cudaSuccess) {
+                ajinative::guarded(&why, [&] {
+                    R.native = std::shared_ptr<ajinative::Rife>(
+                        ajinative::Rife::create(g, R.pw, R.ph, s, &why).release());
+                    return R.native != nullptr;
+                });
+                cudaStreamDestroy(s);
+            } else {
+                why = "cannot create a CUDA stream";
+            }
+        }
+        native_line = R.native ? "Native kernels: " + model + " (" + R.native->describe() + ")"
+                               : "Native kernels not used for " + model + ": " + why +
+                                     "; using " AJI_TRT_PRODUCT;
+    }
+    if (!R.native) {
+        const std::string epath =
+            engine_path_for(c->rife_model_dir, model, settings, c->cuda_dev);
+        int er = ensure_engine(c, model, settings, epath, &R.engine, R.pw, R.ph,
+                               11, &c->rife_model_dir);
+        if (er < 0)
+            return false;
+        if (er == 0)
+            return true;  // building in the background; chain runs without
+                          // rife until aji_poll() triggers a reconfigure
+    }
 
     const size_t plane = (size_t)R.pw * R.ph;
     if (cudaMalloc(&R.in_tensor, plane * 11 * 2) != cudaSuccess ||
@@ -928,23 +853,26 @@ bool setup_rife(aji_ctx *c, const AjiChainConf *chain, int w, int h,
     const double factor = (double)R.num / R.den;
     if (R.pw != w || R.ph != h) {
         snprintf(buf, sizeof(buf),
-                 "Padded to %dx%d, applied RIFE %s Interpolation %.3fx, "
+                 "Padded to %dx%d, applied RIFE v%d Interpolation %.3fx, "
                  "cropped back to %dx%d;    New Video FPS: %.3f",
-                 R.pw, R.ph, model.c_str(), factor, w, h, fps * factor);
+                 R.pw, R.ph, chain->rife_model, factor, w, h, fps * factor);
     } else {
         snprintf(buf, sizeof(buf),
-                 "Applied RIFE %s Interpolation %.3fx;    "
+                 "Applied RIFE v%d Interpolation %.3fx;    "
                  "New Video FPS: %.3f",
-                 model.c_str(), factor, fps * factor);
+                 chain->rife_model, factor, fps * factor);
     }
     // RIFE-first runs after any hoisted pre-RIFE resize but before the upscale
     // models, so its step goes right after the pre-resize line (if one was
     // pushed at index 0); the default (rife-after) appends it last.
-    if (chain->rife_before_upscale)
-        c->log_steps.insert(c->log_steps.begin() + (c->has_pre_resize ? 1 : 0),
-                            buf);
-    else
+    if (before_upscale) {
+        auto at = c->log_steps.begin() + (c->has_pre_resize ? 1 : 0);
+        at = c->log_steps.insert(at, buf);
+        if (!native_line.empty()) c->log_steps.insert(at, native_line);
+    } else {
+        if (!native_line.empty()) c->log_steps.push_back(native_line);
         c->log_steps.push_back(buf);
+    }
     R.enabled = true;
     return true;
 }
@@ -966,6 +894,103 @@ bool push_resize_step(aji_ctx *c, int *cw, int *ch, int nw, int nh)
     return true;
 }
 
+// The model `name` on the native kernels at w x h, or null with *why (the caller
+// then uses TensorRT): the lowered conv nets (SPAN, SPANF3, Compact) on the executor, else the
+// image models (ESRGAN, FDAT, HAT, DAT) on whole frames when they fit in memory. Lowering, and an
+// image-model refusal that is not about the size, are cached per ONNX path for the context's lifetime.
+std::unique_ptr<ajinative::FrameNet> try_native(aji_ctx *c, const std::string &name, int w, int h,
+                                                std::string *why, std::string *what)
+{
+    const std::string path = (fs::u8path(c->model_dir) / fs::u8path(name + ".onnx")).u8string();
+    auto it = c->native_plans.find(path);
+    if (it == c->native_plans.end()) {
+        NativePlan np;
+        std::vector<char> bytes;
+        ajinative::OnnxGraph g;
+        if (!read_file_bytes(path, &bytes))
+            np.why = "cannot read the model";
+        else
+            np.ok = ajinative::guarded(&np.why, [&] {
+                return ajinative::parse_onnx(bytes.data(), bytes.size(), &g, &np.why) && ajinative::lower(g, &np.plan, &np.why, ajinative::kernel_widths_cuda());
+            });
+        it = c->native_plans.emplace(path, std::move(np)).first;
+    }
+    NativePlan &np = it->second;
+    if (!np.ok && np.img_refused) {
+        *why = np.img_why;
+        return nullptr;
+    }
+    cudaStream_t s = nullptr;
+    if (cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking) != cudaSuccess) {
+        *why = "cannot create a CUDA stream";
+        return nullptr;
+    }
+    std::unique_ptr<ajinative::FrameNet> n;
+    if (np.ok) {
+        ajinative::guarded(why, [&] {
+            n = ajinative::FrameNet::lowered(np.plan, w, h, s, why, c->span_precision);
+            return n != nullptr;
+        });
+    } else {
+        // not a conv net the lowering takes: an image model on the whole frame
+        std::vector<char> bytes;
+        ajinative::OnnxGraph g;
+        bool size_only = false;
+        if (!read_file_bytes(path, &bytes))
+            *why = "cannot read the model";
+        else
+            ajinative::guarded(why, [&] {
+                if (!ajinative::parse_onnx(bytes.data(), bytes.size(), &g, why))
+                    return false;
+                bytes.clear();
+                bytes.shrink_to_fit();
+                n = ajinative::FrameNet::image(g, w, h, s, why, &size_only);
+                return n != nullptr;
+            });
+        if (!n && !size_only) {
+            np.img_refused = true;
+            np.img_why = *why;
+        }
+    }
+    cudaStreamDestroy(s);
+    if (n)
+        *what = n->describe();
+    else
+        cudaGetLastError();  // a failed allocation is not sticky; don't leave it for the next check
+    return n;
+}
+
+// The temporal model `name` on the native kernels at its padded input size, or null with *why.
+std::shared_ptr<ajinative::VidNet> try_native_temporal(aji_ctx *c, const std::string &name, int w, int h, int frames,
+                                                      std::string *why)
+{
+    const std::string path = (fs::u8path(c->model_dir) / fs::u8path(name + ".onnx")).u8string();
+    std::vector<char> bytes;
+    ajinative::OnnxGraph g;
+    if (!ajinative::device_supported(c->cuda_dev, why)) return nullptr;
+    if (!read_file_bytes(path, &bytes)) {
+        *why = "cannot read the model";
+        return nullptr;
+    }
+    if (!ajinative::guarded(why, [&] { return ajinative::parse_onnx(bytes.data(), bytes.size(), &g, why); })) return nullptr;
+    cudaStream_t s = nullptr;
+    if (cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking) != cudaSuccess) {
+        *why = "cannot create a CUDA stream";
+        return nullptr;
+    }
+    std::shared_ptr<ajinative::VidNet> n;
+    ajinative::guarded(why, [&] {
+        n.reset(ajinative::VidNet::create(g, w, h, s, why).release());
+        return n != nullptr;
+    });
+    cudaStreamDestroy(s);
+    if (n && n->frames() != frames) {
+        *why = "frame count differs from the model input";
+        n.reset();
+    }
+    return n;
+}
+
 void finalize_log(aji_ctx *c)
 {
     std::string out;
@@ -975,6 +1000,107 @@ void finalize_log(aji_ctx *c)
     for (size_t i = 0; i < c->log_steps.size(); i++)
         out += std::to_string(i + 1) + ". " + c->log_steps[i] + "\n";
     c->current_log = out;
+}
+
+// Input frame count of <model_dir>/<name>.onnx (1 = single-frame model),
+// cached while the file's size/mtime are unchanged.
+aji_ctx::OnnxFrames onnx_frames(aji_ctx *c, const std::string &name)
+{
+    const std::string path =
+        (fs::u8path(c->model_dir) / fs::u8path(name + ".onnx")).u8string();
+    long long size = -1, mtime = 0;
+    ajicore::file_stamp(path, &size, &mtime);
+    auto it = c->onnx_frames.find(path);
+    if (it != c->onnx_frames.end() && it->second.size == size &&
+        it->second.mtime == mtime)
+        return it->second;
+
+    aji_ctx::OnnxFrames f;
+    f.size = size;
+    f.mtime = mtime;
+    std::vector<char> blob;
+    AjiOnnxInput in;
+    if (read_file_bytes(path, &blob) &&
+        aji_onnx_input(blob.data(), blob.size(), &in)) {
+        f.frames = aji_onnx_temporal_frames(in);
+        f.rank5 = in.dims.size() == 5;
+        f.elem_type = in.elem_type;
+        f.dynamic_input = std::any_of(in.dims.begin(), in.dims.end(),
+                                     [](int64_t d) { return d < 0; });
+    }
+    c->onnx_frames[path] = f;
+    return f;
+}
+
+void temporal_teardown(aji_ctx *c)
+{
+    auto &TT = c->temporal;
+    if (TT.enabled && getenv("AJI_TEMPORAL_STATS")) {
+        fprintf(stderr, "aji temporal stats: %llu ingested",
+                (unsigned long long)TT.ingests);
+        for (size_t i = 0; i < TT.st.size(); i++)
+            fprintf(stderr, "; stage %zu (%d frames): %llu runs", i,
+                    TT.st[i].t, (unsigned long long)TT.st[i].runs);
+        if (TT.encodes)
+            fprintf(stderr, "; %llu native frame encodes",
+                    (unsigned long long)TT.encodes);
+        fprintf(stderr, "\n");
+    }
+    for (auto &T : TT.st) {
+        cudaFree(T.ring);
+        cudaFree(T.diff);
+        cudaFree(T.in_tensor);
+        cudaFree(T.out_tensor);
+        cudaFree(T.sel);
+    }
+    TT = {};
+}
+
+// Allocate the history rings and model tensors for the configured temporal
+// stages. Requires the CUDA context to be current.
+bool setup_temporal(aji_ctx *c)
+{
+    auto &TT = c->temporal;
+    TT.r = 0;
+    for (const auto &T : TT.st)
+        TT.r += T.r;
+    for (auto &T : TT.st) {
+        // Stage 0 keeps the last 2R+5 frames ingested (R: the total radius;
+        // callers ingest up to R+4 ahead of the next output, see aji.h).
+        // Later stages are filled in order, on demand, and only ever need
+        // their own window held.
+        T.nslots = &T == &TT.st[0] ? 2 * TT.r + 5 : T.t + 4;
+        const size_t frame = (size_t)3 * T.w * T.h * 2;
+        static const bool fcache = !getenv("AJI_NATIVE_FRAME_CACHE") || strcmp(getenv("AJI_NATIVE_FRAME_CACHE"), "off") != 0;
+        // The cached path gathers a single RGB frame at offset zero. encode() consumes it
+        // on this stream before the next gather. Held frames and run_cached use entry IDs
+        // and persistent features. The uncached gather/run path needs the full window.
+        const auto input = ajinative::temporal_input_layout(T.t, T.native ? T.native->cache_entries() : 0, fcache);
+        if (cudaMalloc(&T.ring, frame * T.nslots) != cudaSuccess ||
+            cudaMalloc((void **)&T.diff, sizeof(float) * T.nslots) !=
+                cudaSuccess ||
+            cudaMalloc(&T.in_tensor, (size_t)3 * input.input_frames * T.pw * T.ph * 2) !=
+                cudaSuccess ||
+            cudaMalloc(&T.out_tensor, (size_t)3 * T.pow * T.poh * 2) !=
+                cudaSuccess) {
+            c->set_error("temporal buffer allocation failed");
+            return false;
+        }
+        cudaMemset(T.diff, 0, sizeof(float) * T.nslots);
+        T.seq.assign(T.nslots, -1);
+        T.gen.assign(T.nslots, 0);
+        if (input.cache_entries) {
+            if (cudaMalloc((void **)&T.sel, sizeof(int) * T.t) != cudaSuccess) {
+                c->set_error("temporal buffer allocation failed");
+                return false;
+            }
+            T.cgen.assign(input.cache_entries, 0);
+        }
+        T.matrix.assign(T.nslots, AJI_MATRIX_BT709);
+        T.range.assign(T.nslots, AJI_RANGE_LIMITED);
+    }
+    TT.enabled = true;
+    return true;
 }
 
 std::string fmt_num(double v)
@@ -996,10 +1122,15 @@ extern "C" AJI_EXPORT aji_ctx *aji_create(const aji_create_params *params)
     auto c = std::make_unique<aji_ctx>();
     c->logger.fn = params->log;
     c->logger.opaque = params->log_opaque;
-    c->graph_ok = !getenv("AJI_NO_GRAPH");  // debug/benchmark escape hatch
+    c->graphs_enabled = !getenv("AJI_NO_GRAPH");  // debug/benchmark escape hatch
 
     if (cuInit(0) != CUDA_SUCCESS) {
         c->set_error("cuInit failed");
+        return nullptr;
+    }
+    cudaError_t initialized = aji_initialize_cuda_runtime();
+    if (initialized != cudaSuccess) {
+        c->set_error("failed to initialize CUDA runtime (error %d)", (int)initialized);
         return nullptr;
     }
     if (params->cuda_context) {
@@ -1012,9 +1143,33 @@ extern "C" AJI_EXPORT aji_ctx *aji_create(const aji_create_params *params)
             return nullptr;
         }
         c->owns_primary = true;
+        c->cu_dev = dev;
+    }
+    {
+        CtxGuard guard(c->cu_ctx);
+        // cudaGetDevice reports the current (pushed) context's device as a
+        // runtime ordinal, the numbering cudaGetDeviceProperties and
+        // trtexec --device use
+        int driver_query = guard.ok ? (int)cuCtxGetDevice(&c->cu_dev) : -1;
+        int runtime_query = driver_query == CUDA_SUCCESS ? (int)cudaGetDevice(&c->cuda_dev) : -1;
+        if (!guard.ok || driver_query != CUDA_SUCCESS || runtime_query != cudaSuccess) {
+            const char *message = runtime_query >= 0 ? cudaGetErrorString((cudaError_t)runtime_query) : "not called";
+            c->set_error("failed to query the CUDA context's device: driver=%d, runtime=%d (%s)",
+                driver_query, runtime_query, message ? message : "unavailable");
+            if (c->owns_primary)
+                cuDevicePrimaryCtxRelease(c->cu_dev);
+            return nullptr;
+        }
+        char name[256];
+        if (cuDeviceGetName(name, sizeof(name), c->cu_dev) == CUDA_SUCCESS)
+            c->gpu_name = name;
     }
 
     c->runtime.reset(nvinfer1::createInferRuntime(c->logger));
+#ifdef AJI_TRTRTX
+    if (ajicore::forced_failure("create"))
+        c->runtime.reset();
+#endif
     if (!c->runtime) {
         c->set_error("createInferRuntime failed");
         return nullptr;
@@ -1030,6 +1185,7 @@ extern "C" AJI_EXPORT aji_ctx *aji_create(const aji_create_params *params)
         c->rife_model_dir =
             params->rife_model_dir ? params->rife_model_dir : "";
         c->async_build = params->async_build != 0;
+        c->check_engines_only = params->async_build == 2;
         return c.release();
     }
 
@@ -1040,27 +1196,6 @@ extern "C" AJI_EXPORT aji_ctx *aji_create(const aji_create_params *params)
     }
     c->max_w = params->max_width;
     c->max_h = params->max_height;
-    c->trtexec = params->trtexec ? params->trtexec : "trtexec";
-    c->trtexec_env = params->trtexec_env ? params->trtexec_env : "";
-    c->rife_model_dir = params->rife_model_dir ? params->rife_model_dir : "";
-    c->direct_rife_model = params->rife_model ? params->rife_model : "";
-    c->direct_rife_num = params->rife_factor_num;
-    c->direct_rife_den = params->rife_factor_den;
-    c->direct_rife_before = params->rife_before_upscale != 0;
-    c->direct_rife_scd_threshold =
-        params->rife_scene_detect_threshold > 0
-            ? params->rife_scene_detect_threshold
-            : 0.150;
-    if (!c->direct_rife_model.empty() && c->rife_model_dir.empty()) {
-        c->set_error("direct RIFE requires rife_model_dir");
-        return nullptr;
-    }
-    if (!c->direct_rife_model.empty() &&
-        (c->direct_rife_num <= c->direct_rife_den ||
-         c->direct_rife_den <= 0)) {
-        c->set_error("direct RIFE factor must be greater than 1");
-        return nullptr;
-    }
     {
         CtxGuard guard(c->cu_ctx);
         if (!guard.ok) {
@@ -1077,7 +1212,7 @@ extern "C" AJI_EXPORT aji_ctx *aji_create(const aji_create_params *params)
         c->scale = c->direct.out_w / pw;
         const size_t bytes =
             (size_t)3 * c->max_w * c->max_h * 2 * c->scale * c->scale;
-        if (!ensure_buffers(c.get(), bytes))
+        if (!ensure_buffers(c.get(), bytes, bytes))
             return nullptr;
     }
     return c.release();
@@ -1099,12 +1234,14 @@ extern "C" AJI_EXPORT int aji_configure(aji_ctx *c, int w, int h, double fps,
     if (!c || w < 2 || h < 2 || (w & 1) || (h & 1))
         return AJI_ERR_SHAPE;
 
+    // Drain before changing TRT shapes or releasing any captured plan, model or chain buffer.
+    CtxGuard guard(c->cu_ctx);
+    if (!guard.ok || cudaDeviceSynchronize() != cudaSuccess) {
+        c->set_error("could not drain the CUDA context for configure");
+        return AJI_ERR_CUDA;
+    }
+    reset_chain_graphs(c);
     if (!c->conf_mode) {
-        CtxGuard guard(c->cu_ctx);
-        if (!guard.ok) {
-            c->set_error("cuCtxPushCurrent failed");
-            return AJI_ERR_CUDA;
-        }
         if (w > c->max_w || h > c->max_h) {
             c->set_error("input %dx%d exceeds direct-mode max %dx%d", w, h,
                          c->max_w, c->max_h);
@@ -1119,37 +1256,6 @@ extern "C" AJI_EXPORT int aji_configure(aji_ctx *c, int w, int h, double fps,
         c->in_w = w; c->in_h = h;
         c->out_w = (int)od.d[3]; c->out_h = (int)od.d[2];
         c->active = true;
-
-        rife_teardown(c);
-        c->log_info.clear();
-        c->log_steps.clear();
-        {
-            char buf[160];
-            snprintf(buf, sizeof(buf),
-                     "Original Video Resolution: %dx%d;    Original Video FPS: %.3f",
-                     w, h, fps);
-            c->log_info.push_back(buf);
-            snprintf(buf, sizeof(buf),
-                     "Applied direct upscale engine;    New Video Resolution: %dx%d",
-                     c->out_w, c->out_h);
-            c->log_steps.push_back(buf);
-        }
-        if (!c->direct_rife_model.empty()) {
-            AjiChainConf chain;
-            chain.rife = true;
-            chain.rife_factor_num = c->direct_rife_num;
-            chain.rife_factor_den = c->direct_rife_den;
-            chain.rife_before_upscale = c->direct_rife_before;
-            chain.rife_scd_threshold = c->direct_rife_scd_threshold;
-            const int rw = chain.rife_before_upscale ? w : c->out_w;
-            const int rh = chain.rife_before_upscale ? h : c->out_h;
-            if (!setup_rife(c, &chain, rw, rh, fps)) {
-                finalize_log(c);
-                return AJI_ERR_ENGINE;
-            }
-            c->rife.before_upscale = chain.rife_before_upscale;
-        }
-        finalize_log(c);
         if (out_w) *out_w = c->out_w;
         if (out_h) *out_h = c->out_h;
         return 1;
@@ -1160,20 +1266,8 @@ extern "C" AJI_EXPORT int aji_configure(aji_ctx *c, int w, int h, double fps,
     std::string err;
     aji_conf_load(c->conf_path.c_str(), &c->conf, &err);
 
-    // Held from here: clearing steps frees their resize plans (cudaFree),
-    // and plan creation below allocates.
-    CtxGuard guard(c->cu_ctx);
-    if (!guard.ok) {
-        c->set_error("cuCtxPushCurrent failed");
-        return AJI_ERR_CUDA;
-    }
-
-    // Ticketed (pipelined) callers drain before reconfiguring, but the
-    // teardown below frees device state in-flight work may reference -
-    // make that unconditional.
-    cudaDeviceSynchronize();
-
     c->engines.clear();
+    c->natives.clear();
     for (Step &st : c->steps)
         aji_plan_destroy(st.plan);
     c->steps.clear();
@@ -1185,10 +1279,7 @@ extern "C" AJI_EXPORT int aji_configure(aji_ctx *c, int w, int h, double fps,
     c->pre_src_w = c->pre_src_h = 0;
     c->work_w = c->work_h = 0;
     rife_teardown(c);
-    if (c->graph_exec) {
-        cudaGraphExecDestroy(c->graph_exec);
-        c->graph_exec = nullptr;
-    }
+    temporal_teardown(c);
     c->log_info.clear();
     c->log_steps.clear();
     c->active = false;
@@ -1196,6 +1287,7 @@ extern "C" AJI_EXPORT int aji_configure(aji_ctx *c, int w, int h, double fps,
     c->out_w = w; c->out_h = h;
 
     auto sit = c->conf.slots.find(c->slot);
+    c->span_precision = sit == c->conf.slots.end() ? ajinative::SpanPrecision::Default : sit->second.span_precision;
     std::string profile = sit != c->conf.slots.end()
                               ? sit->second.profile_name : "(missing slot)";
     if (c->slot == 0)
@@ -1203,6 +1295,8 @@ extern "C" AJI_EXPORT int aji_configure(aji_ctx *c, int w, int h, double fps,
     else if (c->slot < 10)
         profile = std::to_string(c->slot) + ". " + profile;
     c->log_info.push_back("Upscale Profile: " + profile);
+    if (!c->gpu_name.empty())
+        c->log_info.push_back("GPU: " + c->gpu_name);
     {
         char buf[128];
         snprintf(buf, sizeof(buf),
@@ -1211,27 +1305,8 @@ extern "C" AJI_EXPORT int aji_configure(aji_ctx *c, int w, int h, double fps,
         c->log_info.push_back(buf);
     }
 
-    const AjiChainConf *chain = nullptr;
-    if (sit != c->conf.slots.end()) {
-        const double px = (double)w * h;
-        for (const auto &ch : sit->second.chains) {
-            if (ch.min_px <= px && px <= ch.max_px &&
-                ch.min_fps <= fps && fps <= ch.max_fps) {
-                // Skip a matching chain whose model file is missing (e.g. a
-                // stale config reference after a model rename): degrade to the
-                // next chain / passthrough instead of failing playback.
-                std::string missing = aji_chain_missing_model(c->model_dir, ch);
-                if (!missing.empty()) {
-                    c->log_info.push_back(
-                        "Chain " + std::to_string(ch.index) +
-                        " skipped: model not found: " + missing + ".onnx");
-                    continue;
-                }
-                chain = &ch;
-                break;
-            }
-        }
-    }
+    const AjiChainConf *chain = aji_select_chain(c->conf, c->slot, c->model_dir,
+                                                 w, h, fps, &c->log_info);
     if (!chain) {
         c->log_info.push_back("No Chains Activated");
         finalize_log(c);
@@ -1246,9 +1321,10 @@ extern "C" AJI_EXPORT int aji_configure(aji_ctx *c, int w, int h, double fps,
         chain->max_resolution + ";    FPS Range: " + fmt_num(chain->min_fps) +
         " - " + fmt_num(chain->max_fps));
 
-    // The model directory may also contain deploy.sh/manual engines or caches
-    // for other devices. Filenames do not prove incompatibility: never sweep
-    // this directory. ensure_engine handles only the requested cache entry.
+    if (!c->engines_cleaned && !c->check_engines_only) {
+        clean_stale_engines(c);
+        c->engines_cleaned = true;
+    }
 
     std::string settings_tpl = c->conf.trt_engine_settings.empty()
                                    ? DEFAULT_TRT_ENGINE_SETTINGS
@@ -1256,13 +1332,68 @@ extern "C" AJI_EXPORT int aji_configure(aji_ctx *c, int w, int h, double fps,
 
     int cw = w, ch = h;
 
+    // Temporal models: frame counts per model step (conf override, else the
+    // onnx input shape). Each one becomes a temporal stage.
+    std::vector<aji_ctx::OnnxFrames> model_frames(chain->models.size());
+    int n_temporal = 0;
+    for (size_t mi = 0; mi < chain->models.size(); mi++) {
+        const auto &m = chain->models[mi];
+        if (m.name.empty())
+            continue;
+        model_frames[mi] = onnx_frames(c, m.name);
+        if (m.frames > 0)
+            model_frames[mi].frames = m.frames;
+        const int t = model_frames[mi].frames;
+        // Without a shape profile trtexec replaces dynamic dimensions with
+        // 1, creating an unusable engine that gets rebuilt on every retry.
+        // Temporal models get an explicit shape below regardless of preset.
+        if (t <= 1 && model_frames[mi].dynamic_input &&
+            settings_tpl.find("--minShapes=") == std::string::npos &&
+            settings_tpl.find("--optShapes=") == std::string::npos &&
+            settings_tpl.find("--maxShapes=") == std::string::npos) {
+            c->set_error("%s: Static ONNX requires a model with fixed input "
+                         "dimensions. This model has dynamic dimensions; "
+                         "select Static or Dynamic in the TensorRT engine "
+                         "settings (or set --optShapes=input:%%video_resolution%%).",
+                         m.name.c_str());
+            finalize_log(c);
+            return AJI_ERR_CONF;
+        }
+        if (t <= 1)
+            continue;
+        if (t % 2 == 0 || t > AJI_TEMPORAL_MAX) {
+            c->set_error("%s: temporal models need an odd frame count up to "
+                         "%d (got %d)", m.name.c_str(), AJI_TEMPORAL_MAX, t);
+            finalize_log(c);
+            return AJI_ERR_CONF;
+        }
+        if (model_frames[mi].elem_type == 1 /* FLOAT */) {
+            c->set_error("%s: model input is fp32; temporal models need fp16 "
+                         "I/O (traiNNer-redux convert_to_onnx: io_dtype: fp16)",
+                         m.name.c_str());
+            finalize_log(c);
+            return AJI_ERR_CONF;
+        }
+        n_temporal++;
+    }
+    // RIFE-first would feed interpolated frames into the temporal model's
+    // window; interpolate the upscaled frames instead.
+    const bool rife_before = chain->rife_before_upscale && n_temporal == 0;
+    // A factor of 1 (the conf default when only chain_N_rife=yes is set)
+    // adds no frames: don't build or run RIFE for it.
+    const bool rife_requested = chain->rife && chain->rife_factor_den > 0 &&
+                                chain->rife_factor_num > chain->rife_factor_den;
+    if (rife_requested && chain->rife_before_upscale && n_temporal)
+        c->log_steps.push_back("RIFE before upscale is not supported with a "
+                               "temporal model; interpolating after upscale");
+
     // Pre-RIFE downscale: in rife-first mode, hoist the FIRST model's explicit
     // "resize before upscale" ahead of RIFE so interpolation runs on the
     // smaller frame (order: resize -> RIFE -> upscale). The filter applies it
     // to source frames via aji_resize; the upscale chain then starts here at
     // the work resolution. Rife-after and no-RIFE paths are unaffected.
-    const bool rife_first_mode = chain->rife && !c->rife_model_dir.empty() &&
-                                 chain->rife_before_upscale;
+    const bool rife_first_mode = rife_requested && !c->rife_model_dir.empty() &&
+                                 rife_before;
     if (rife_first_mode && !chain->models.empty()) {
         int ww, wh;
         if (first_resize_target(chain->models[0], w, h, &ww, &wh)) {
@@ -1358,16 +1489,90 @@ extern "C" AJI_EXPORT int aji_configure(aji_ctx *c, int w, int h, double fps,
         if (m.name.empty())
             continue;
 
-        char dims[48];
-        snprintf(dims, sizeof(dims), "1x3x%dx%d", ch, cw);
+        // Temporal models are built static at the input padded to mod 32:
+        // the exported graphs only accept their alignment (TFDAT: 8-32 by
+        // scale), and the output is cropped back.
+        const int t = model_frames[mi].frames;
+
+        // The native kernels when they can run this model (unless native=off), else TensorRT below
+        if (c->conf.native && t <= 1) {
+            std::string why, what;
+            auto ex = try_native(c, m.name, cw, ch, &why, &what);
+            if (ex) {
+                c->log_steps.push_back("Native kernels: " + m.name + " (" + what + ")");
+                cw = ex->out_w(); ch = ex->out_h();
+                c->natives.push_back(std::move(ex));
+                c->steps.push_back({Step::NATIVE, cw, ch, (int)c->natives.size() - 1});
+                snprintf(buf, sizeof(buf),
+                         "Applied Model: %s;    New Video Resolution: %dx%d",
+                         m.name.c_str(), cw, ch);
+                any_model = true;
+                c->log_steps.push_back(buf);
+                max_bytes = std::max(max_bytes, (size_t)3 * cw * ch * 2);
+                continue;
+            }
+            c->log_steps.push_back("Native kernels not used for " + m.name + ": " + why +
+                                   "; using " AJI_TRT_PRODUCT);
+        }
+
+        const bool rank5 = t > 1 && model_frames[mi].rank5;
+        const int bw = t > 1 ? (cw + 31) / 32 * 32 : cw;
+        const int bh = t > 1 ? (ch + 31) / 32 * 32 : ch;
+        // Temporal models on the native kernels when they can (unless native=off), else TensorRT below
+        std::shared_ptr<ajinative::VidNet> tnative;
+        if (c->conf.native && t > 1) {
+            std::string why;
+            tnative = try_native_temporal(c, m.name, bw, bh, t, &why);
+            c->log_steps.push_back(tnative ? "Native kernels: " + m.name + " (" + tnative->describe() + ")"
+                                           : "Native kernels not used for " + m.name + ": " + why + "; using " AJI_TRT_PRODUCT);
+        }
+        if (tnative) {
+            const int sc = tnative->scale();
+            c->temporal.st.emplace_back();
+            auto &T = c->temporal.st.back();
+            T.t = t;
+            T.r = (t - 1) / 2;
+            T.w = cw; T.h = ch;
+            T.pw = bw; T.ph = bh;
+            T.pow = bw * sc; T.poh = bh * sc;
+            T.ow = cw * sc; T.oh = ch * sc;
+            T.threshold = (float)m.temporal_scene_threshold;
+            T.step_idx = c->steps.size();
+            T.native = tnative;
+            c->steps.push_back({Step::TEMPORAL, T.ow, T.oh, -1});
+            max_bytes = std::max(max_bytes, (size_t)3 * T.ow * T.oh * 2);
+            cw = T.ow; ch = T.oh;
+            if (T.threshold > 0)
+                snprintf(buf, sizeof(buf),
+                         "Applied Temporal Model: %s (%d frames, scene "
+                         "threshold %g);    New Video Resolution: %dx%d",
+                         m.name.c_str(), t, T.threshold, cw, ch);
+            else
+                snprintf(buf, sizeof(buf),
+                         "Applied Temporal Model: %s (%d frames);    "
+                         "New Video Resolution: %dx%d",
+                         m.name.c_str(), t, cw, ch);
+            any_model = true;
+            c->log_steps.push_back(buf);
+            continue;
+        }
+        char dims[64];
+        if (rank5)
+            snprintf(dims, sizeof(dims), "1x%dx3x%dx%d", t, bh, bw);
+        else
+            snprintf(dims, sizeof(dims), "1x%dx%dx%d", 3 * t, bh, bw);
         std::string settings = settings_tpl;
+        if (t > 1 && settings.find("%video_resolution%") == std::string::npos)
+            settings = DEFAULT_TRT_ENGINE_SETTINGS;  // custom 1x3 shapes
         size_t pos;
         while ((pos = settings.find("%video_resolution%")) != std::string::npos)
             settings.replace(pos, strlen("%video_resolution%"), dims);
 
-        const std::string epath = engine_path_for(c->model_dir, m.name, settings);
+        const std::string epath =
+            engine_path_for(c->model_dir, m.name, settings, c->cuda_dev);
         ModelEngine me;
-        int er = ensure_engine(c, m.name, settings, epath, &me, cw, ch, 3);
+        int er = ensure_engine(c, m.name, settings, epath, &me, bw, bh, 3 * t,
+                               nullptr, rank5 ? t : 0);
         if (er < 0) {
             finalize_log(c);
             return AJI_ERR_ENGINE;
@@ -1380,36 +1585,97 @@ extern "C" AJI_EXPORT int aji_configure(aji_ctx *c, int w, int h, double fps,
             if (out_h) *out_h = h;
             return 0;
         }
-        cw = me.out_w; ch = me.out_h;
-        c->engines.push_back(std::move(me));
-        c->steps.push_back({Step::MODEL, cw, ch, (int)c->engines.size() - 1});
+        if (t > 1) {
+            c->temporal.st.emplace_back();
+            auto &T = c->temporal.st.back();
+            const int sx = me.out_w / bw, sy = me.out_h / bh;
+            if (sx < 1 || sy < 1 || me.out_w != sx * bw ||
+                me.out_h != sy * bh) {
+                c->set_error("%s: output %dx%d is not an integer scale of the "
+                             "input %dx%d", m.name.c_str(), me.out_w,
+                             me.out_h, bw, bh);
+                finalize_log(c);
+                return AJI_ERR_ENGINE;
+            }
+            T.t = t;
+            T.r = (t - 1) / 2;
+            T.w = cw; T.h = ch;
+            T.pw = bw; T.ph = bh;
+            T.pow = me.out_w; T.poh = me.out_h;
+            T.ow = cw * sx; T.oh = ch * sy;
+            T.threshold = (float)m.temporal_scene_threshold;
+            T.step_idx = c->steps.size();
+            c->engines.push_back(std::move(me));
+            c->steps.push_back({Step::TEMPORAL, T.ow, T.oh,
+                                (int)c->engines.size() - 1});
+            max_bytes = std::max(max_bytes, (size_t)3 * T.ow * T.oh * 2);
+            cw = T.ow; ch = T.oh;
+            if (T.threshold > 0)
+                snprintf(buf, sizeof(buf),
+                         "Applied Temporal Model: %s (%d frames, scene "
+                         "threshold %g);    New Video Resolution: %dx%d",
+                         m.name.c_str(), t, T.threshold, cw, ch);
+            else
+                snprintf(buf, sizeof(buf),
+                         "Applied Temporal Model: %s (%d frames);    "
+                         "New Video Resolution: %dx%d",
+                         m.name.c_str(), t, cw, ch);
+        } else {
+            cw = me.out_w; ch = me.out_h;
+            c->engines.push_back(std::move(me));
+            c->steps.push_back({Step::MODEL, cw, ch,
+                                (int)c->engines.size() - 1});
+            snprintf(buf, sizeof(buf),
+                     "Applied Model: %s;    New Video Resolution: %dx%d",
+                     m.name.c_str(), cw, ch);
+        }
         any_model = true;
-        snprintf(buf, sizeof(buf),
-                 "Applied Model: %s;    New Video Resolution: %dx%d",
-                 m.name.c_str(), cw, ch);
         c->log_steps.push_back(buf);
         max_bytes = std::max(max_bytes, (size_t)3 * cw * ch * 2);
     }
 
-    if (chain->rife) {
+    if (rife_requested) {
         if (!c->rife_model_dir.empty()) {
             // RIFE-first interpolates at the work resolution (source, or the
             // hoisted pre-RIFE downscale); the upscale models then run on every
             // frame. The default (rife-after) interpolates the already-upscaled
             // frames (cw, ch). aji_infer_rife validates its inputs against these
             // configured dims either way.
-            const int rw = chain->rife_before_upscale ? rife_in_w : cw;
-            const int rh = chain->rife_before_upscale ? rife_in_h : ch;
-            if (!setup_rife(c, chain, rw, rh, fps)) {
+            const int rw = rife_before ? rife_in_w : cw;
+            const int rh = rife_before ? rife_in_h : ch;
+            if (!setup_rife(c, chain, rw, rh, fps, rife_before)) {
                 finalize_log(c);
                 return AJI_ERR_ENGINE;
             }
-            c->rife.before_upscale = chain->rife_before_upscale;
+            c->rife.before_upscale = rife_before;
         } else {
             c->log_steps.push_back(
                 "RIFE requested by the chain but no rife model dir is "
                 "configured; interpolation disabled");
         }
+    }
+
+    if (c->has_pre_resize && !c->rife.enabled) {
+        // RIFE is still building in the background (or its build failed):
+        // aji_rife_before_upscale() and aji_pre_resize() report no RIFE, so
+        // callers feed source-resolution frames to aji_infer. Keep the
+        // hoisted resize inside the chain until RIFE is ready, moving its
+        // plan into the step.
+        Step st{Step::RESIZE, c->work_w, c->work_h, -1};
+        st.plan = c->pre_resize_plan;
+        c->steps.insert(c->steps.begin(), st);
+        c->pre_resize_plan = nullptr;
+        c->has_pre_resize = false;
+        for (std::string &line : c->log_steps) {
+            const std::string tag = " (before RIFE)";
+            if (line.size() > tag.size() &&
+                line.compare(line.size() - tag.size(), tag.size(), tag) == 0) {
+                line.erase(line.size() - tag.size());
+                break;
+            }
+        }
+        c->pre_src_w = c->pre_src_h = 0;
+        c->work_w = c->work_h = 0;
     }
 
     finalize_log(c);
@@ -1422,7 +1688,19 @@ extern "C" AJI_EXPORT int aji_configure(aji_ctx *c, int w, int h, double fps,
         return 0;
     }
 
-    if (!ensure_buffers(c, max_bytes))
+    // A resize can grow the image before a later one (the dynamic engine's
+    // maxShapes cap) shrinks it again within the same model's loop pass, so
+    // the per-model sizes above can miss an intermediate tensor. Every step
+    // writes its output to the ping-pong buffers: size them for the largest.
+    for (const Step &st : c->steps)
+        max_bytes = std::max(max_bytes, (size_t)3 * st.out_w * st.out_h * 2);
+    // A single native step reads source-sized RGB from buf[0] and writes its result to buf[1].
+    const bool single_native = c->steps.size() == 1 && c->steps[0].kind == Step::NATIVE &&
+                               !c->has_pre_resize && !c->rife.enabled && c->temporal.st.empty();
+    const size_t first_bytes = single_native ? (size_t)3 * w * h * 2 : max_bytes;
+    if (!ensure_buffers(c, first_bytes, max_bytes))
+        return AJI_ERR_CUDA;
+    if (!c->temporal.st.empty() && !setup_temporal(c))
         return AJI_ERR_CUDA;
 
     // In hoist mode the filter downscales source -> work via aji_resize and
@@ -1462,14 +1740,116 @@ static bool copy_plane(void *dst, size_t dpitch, const void *src,
                              cudaMemcpyDeviceToDevice, s) == cudaSuccess;
 }
 
+// Identify every caller-plane conversion by its actual CUfunction, then verify the captured
+// pointer and pitch for each plane. TensorRT may insert its own kernels, events or child graphs.
+static bool find_frame_nodes(aji_ctx *c, const aji_frame &in, const aji_frame &out)
+{
+    auto &graph = c->frame_graph;
+    const auto kernels = ajigraph::conversion_kernels(in.format, out.format, c->post_plan);
+    std::vector<cudaFunction_t> functions(kernels.size());
+    std::vector<bool> found(kernels.size());
+    for (size_t i = 0; i < kernels.size(); ++i)
+        if (cudaGetFuncBySymbol(&functions[i], kernels[i].symbol) != cudaSuccess) return false;
+
+    size_t count = 0;
+    if (cudaGraphGetNodes(graph.source, nullptr, &count) != cudaSuccess || !count) return false;
+    std::vector<cudaGraphNode_t> nodes(count);
+    if (cudaGraphGetNodes(graph.source, nodes.data(), &count) != cudaSuccess) return false;
+    for (auto node : nodes) {
+        cudaGraphNodeType type;
+        if (cudaGraphNodeGetType(node, &type) != cudaSuccess) return false;
+        if (type != cudaGraphNodeTypeKernel) continue;
+        CUDA_KERNEL_NODE_PARAMS driver{};
+        if (cuGraphKernelNodeGetParams(node, &driver) != CUDA_SUCCESS) return false;
+        if (!driver.func && driver.kern && cuKernelGetFunction(&driver.func, driver.kern) != CUDA_SUCCESS)
+            return false;
+        const auto it = std::find(functions.begin(), functions.end(), driver.func);
+        if (it == functions.end()) continue;  // model or internal resize/filter kernel
+        const size_t i = it - functions.begin();
+        const auto &kernel = kernels[i];
+        if (!kernel.expected || found[i]) return false;
+        aji_ctx::FrameNode binding{};
+        binding.node = node;
+        binding.kernel = kernel;
+        if (cudaGraphKernelNodeGetParams(node, &binding.params) != cudaSuccess ||
+            !binding.params.kernelParams || binding.params.extra ||
+            !kernel.matches(binding.params.kernelParams, kernel.output ? out : in))
+            return false;
+        // The source graph owns these immutable argument values for its lifetime. Only the
+        // executable is updated, so tables, constants and the launch geometry stay valid.
+        // Use this backend's registered host symbol for runtime updates after a library reload.
+        binding.params.func = const_cast<void *>(kernel.symbol);
+        std::copy_n(binding.params.kernelParams, kernel.nargs, binding.args.begin());
+        graph.nodes.push_back(binding);
+        found[i] = true;
+    }
+    for (size_t i = 0; i < kernels.size(); ++i)
+        if (found[i] != kernels[i].expected) return false;
+    return true;
+}
+
+static bool infer_via_frame_graph(aji_ctx *c, const aji_frame *in, const aji_frame *out,
+                                  cudaStream_t stream, int *ret)
+{
+    auto &graph = c->frame_graph;
+    auto disable = [&]() {
+        graph.clear();
+        cudaGetLastError();
+        c->update_ok = false;
+        c->verbose("updatable frame graph unavailable; using staged fallback");
+    };
+    if (graph.exec) {
+        for (auto &node : graph.nodes) {
+            node.kernel.bind(node.args.data(), node.kernel.output ? *out : *in);
+            auto params = node.params;
+            params.kernelParams = node.args.data();
+            if (cudaGraphExecKernelNodeSetParams(graph.exec, node.node, &params) != cudaSuccess) {
+                disable();  // discard even a partially updated exec; nothing launched for this frame
+                return false;
+            }
+        }
+        if (cudaGraphLaunch(graph.exec, stream) != cudaSuccess) {
+            disable();
+            c->set_error("CUDA frame graph launch failed");
+            *ret = AJI_ERR_CUDA;
+        } else {
+            *ret = AJI_OK;
+        }
+        return true;
+    }
+
+    // Eager warmup produces this frame and allocates all shape-dependent plans and model scratch.
+    *ret = run_chain(c, in, out, stream);
+    if (*ret != AJI_OK) return true;
+    if (cudaStreamSynchronize(stream) != cudaSuccess) {
+        c->set_error("CUDA frame graph warmup failed");
+        *ret = AJI_ERR_CUDA;
+        return true;
+    }
+    bool ok = cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal) == cudaSuccess;
+    if (ok) {
+        const int body = run_chain(c, in, out, stream);
+        const auto ended = cudaStreamEndCapture(stream, &graph.source);  // always end a begun capture
+        ok = body == AJI_OK && ended == cudaSuccess && graph.source;
+    }
+    if (ok && find_frame_nodes(c, *in, *out) &&
+        cudaGraphInstantiate(&graph.exec, graph.source, 0) == cudaSuccess) {
+        c->verbose("captured updatable frame graph (%zu conversion nodes)", graph.nodes.size());
+    } else {
+        disable();
+        c->errbuf[0] = '\0';  // the optional capture failed after the warmup produced valid output
+    }
+    return true;
+}
+
 // Run the chain via a captured CUDA graph. Returns true if the frame was
 // handled (*ret holds the status); false means fall back to the plain path.
-static bool infer_via_graph(aji_ctx *c, const aji_frame *in,
+static bool infer_via_staged_graph(aji_ctx *c, const aji_frame *in,
                             const aji_frame *out, cudaStream_t stream,
                             int *ret)
 {
-    const bool out444 = out->format == AJI_FMT_YUV444P16;
-    const bool in444 = in->format == AJI_FMT_YUV444P16;
+    const bool out444 = aji_format_is_444(out->format);
+    const bool in444 = aji_format_is_444(in->format);
     const int bpp = (in->format == AJI_FMT_P010 || in444) ? 2 : 1;
     // output bytes/sample is the OUTPUT format's (NV12 is the only 8-bit one);
     // input bpp must not leak in here, or NV12->P010 staging is half-sized.
@@ -1483,7 +1863,7 @@ static bool infer_via_graph(aji_ctx *c, const aji_frame *in,
                       in444 ? in_y * 3 : in_y * 3 / 2) ||
         !ensure_stage(&c->stage_out, &c->stage_out_bytes,
                       out444 ? out_y * 3 : out_y * 3 / 2)) {
-        c->graph_ok = false;
+        c->staged_ok = false;
         return false;
     }
 
@@ -1513,25 +1893,22 @@ static bool infer_via_graph(aji_ctx *c, const aji_frame *in,
         (in444 &&
          !copy_plane(sin.plane[2], in_row, in->plane[2], in->stride[2],
                      in_row, in->height, stream))) {
-        c->graph_ok = false;
+        c->staged_ok = false;
         return false;
     }
 
-    const int key[9] = {in->format, in->width, in->height, in->siting,
-                        in->matrix, in->range, out->width, out->height,
-                        out->format};
-    if (!c->graph_exec || memcmp(key, c->graph_key, sizeof(key)) != 0) {
-        if (c->graph_exec) {
-            cudaGraphExecDestroy(c->graph_exec);
-            c->graph_exec = nullptr;
-        }
+    if (!c->staged_exec) {
         // Warmup run on the staging buffers: performs all lazy allocations
         // (plans, TRT internals) so the capture below is allocation-free,
         // and already computes this frame's output.
         *ret = run_chain(c, &sin, &sout, stream);
         if (*ret != AJI_OK)
             return true;
-        cudaStreamSynchronize(stream);
+        if (cudaStreamSynchronize(stream) != cudaSuccess) {
+            c->set_error("staged CUDA graph warmup failed");
+            *ret = AJI_ERR_CUDA;
+            return true;
+        }
 
         cudaGraph_t graph = nullptr;
         bool ok = cudaStreamBeginCapture(stream,
@@ -1543,21 +1920,26 @@ static bool infer_via_graph(aji_ctx *c, const aji_frame *in,
             ok = ok && ce == cudaSuccess && graph;
         }
         if (ok)
-            ok = cudaGraphInstantiate(&c->graph_exec, graph, 0) == cudaSuccess;
+            ok = cudaGraphInstantiate(&c->staged_exec, graph, 0) == cudaSuccess;
         if (graph)
             cudaGraphDestroy(graph);
         if (ok) {
-            memcpy(c->graph_key, key, sizeof(key));
-            c->verbose("chain captured as CUDA graph");
+            c->verbose("chain captured as staged CUDA graph");
         } else {
+            if (c->staged_exec) cudaGraphExecDestroy(c->staged_exec);
+            c->staged_exec = nullptr;
             cudaGetLastError();  // clear sticky capture errors
-            c->graph_ok = false;
+            c->errbuf[0] = '\0';
+            c->staged_ok = false;
             c->verbose("CUDA graph capture unavailable; per-call launches");
             // the warmup output on staging is still valid - fall through
         }
     } else {
-        if (cudaGraphLaunch(c->graph_exec, stream) != cudaSuccess) {
-            c->graph_ok = false;
+        if (cudaGraphLaunch(c->staged_exec, stream) != cudaSuccess) {
+            cudaGraphExecDestroy(c->staged_exec);
+            c->staged_exec = nullptr;
+            cudaGetLastError();
+            c->staged_ok = false;
             return false;  // plain path recomputes from the real frame
         }
     }
@@ -1587,17 +1969,22 @@ extern "C" AJI_EXPORT int aji_infer(aji_ctx *c, const aji_frame *in,
         c->set_error("aji_infer without an active configuration");
         return AJI_ERR;
     }
+    if (c->temporal.enabled) {
+        c->set_error("the active chain has a temporal model: use "
+                     "aji_ingest + aji_infer_seq");
+        return AJI_ERR;
+    }
     if (in->format != AJI_FMT_NV12 && in->format != AJI_FMT_P010 &&
-        in->format != AJI_FMT_YUV444P16) {
+        !aji_format_is_444(in->format)) {
         c->set_error("unsupported input format %d", in->format);
         return AJI_ERR_FORMAT;
     }
     // Output is independent of input: any 4:2:0 (NV12/P010) or 4:4:4
-    // (YUV444P16). The post-kernel quantizes to the output format's depth,
+    // (planar 4:4:4). The post-kernel quantizes to the output format's depth,
     // so NV12->P010 (8-bit source, 10-bit output) and P010->NV12 are on-GPU.
     if (out->format != AJI_FMT_NV12 && out->format != AJI_FMT_P010 &&
-        out->format != AJI_FMT_YUV444P16) {
-        c->set_error("unsupported output format %d (nv12/p010/yuv444p16)",
+        !aji_format_is_444(out->format)) {
+        c->set_error("unsupported output format %d (nv12/p010/planar 444)",
                      out->format);
         return AJI_ERR_FORMAT;
     }
@@ -1616,29 +2003,39 @@ extern "C" AJI_EXPORT int aji_infer(aji_ctx *c, const aji_frame *in,
     }
     cudaStream_t stream = (cudaStream_t)cu_stream;
 
-    // Graph replay needs a non-default stream (capture restriction).
-    if (c->graph_ok && stream) {
-        int ret;
-        if (infer_via_graph(c, in, out, stream, &ret))
-            return ret;
+    if (c->graphs_enabled) {
+        const auto key = ajigraph::frame_key(*in, *out);
+        if (c->graph_key != key) {
+            // Also invalidate on an eager/default-stream call: it may replace the pre/post plan.
+            if (c->graph_key != ajigraph::FrameKey{} && cudaDeviceSynchronize() != cudaSuccess) {
+                c->set_error("could not drain previous frame graph");
+                return AJI_ERR_CUDA;
+            }
+            reset_chain_graphs(c);
+            c->graph_key = key;
+        }
+        if (stream && stream != cudaStreamLegacy && stream != cudaStreamPerThread) {
+            int ret;
+            // RIFE-enabled chains keep staging until caller-plane replay is validated with interpolation.
+            if (c->update_ok && !c->rife.enabled && infer_via_frame_graph(c, in, out, stream, &ret))
+                return ret;
+            if (c->staged_ok && infer_via_staged_graph(c, in, out, stream, &ret))
+                return ret;
+        }
     }
     return run_chain(c, in, out, stream);
 }
 
-// The chain body: pre -> (model/resize steps) -> post, launched on `stream`
-// against whatever plane pointers the frame descriptors carry (real frames
-// on the plain path, stable staging buffers on the graph path). Everything
-// in here must be capture-safe once warm: allocations only happen on plan
-// key changes, which a warmup run performs before any capture.
-static int run_chain(aji_ctx *c, const aji_frame *in, const aji_frame *out,
-                     cudaStream_t stream)
+// Source frame -> fp16 NCHW RGB in dst (the chain's first buffer).
+static int run_pre(aji_ctx *c, const aji_frame *in, void *dst,
+                   cudaStream_t stream)
 {
     const aji_csp csp = make_csp(in);
 
     // 4:4:4 input is already full-resolution: pure matrix convert, no chroma
     // upsample and no plan (aji_pre_plan_create hardcodes w>>1/h>>1 chroma and
     // would silently corrupt 444). Mirrors the RIFE f444 branch.
-    const bool in444 = in->format == AJI_FMT_YUV444P16;
+    const bool in444 = aji_format_is_444(in->format);
     if (!in444) {
         const int pkey[4] = {in->format, in->width, in->height, in->siting};
         if (!c->pre_plan || memcmp(pkey, c->pre_key, sizeof(pkey)) != 0) {
@@ -1653,67 +2050,136 @@ static int run_chain(aji_ctx *c, const aji_frame *in, const aji_frame *out,
         }
     }
 
-    int cur = 0;
     int err = in444
         ? aji_run_pre444(in->width, in->height, in->plane[0], in->stride[0],
                          in->plane[1], in->stride[1], in->plane[2],
-                         in->stride[2], &csp, c->buf[cur], stream)
+                         in->stride[2], &csp, dst, stream)
         : aji_run_pre(c->pre_plan, in->plane[0], in->stride[0],
-                      in->plane[1], in->stride[1], &csp, c->buf[cur], stream);
+                      in->plane[1], in->stride[1], &csp, dst, stream);
     if (err) {
         c->set_error("pre-kernel failed: %s", cudaGetErrorString((cudaError_t)err));
         return AJI_ERR_CUDA;
     }
+    return AJI_OK;
+}
 
-    int cw = in->width, ch = in->height;
+static size_t tensor_elems(const nvinfer1::Dims &d)
+{
+    size_t n = 1;
+    for (int i = 0; i < d.nbDims; i++)
+        n *= (size_t)(d.d[i] > 0 ? d.d[i] : 0);
+    return n;
+}
 
-    if (!c->conf_mode) {
-        ModelEngine &me = c->direct;
-        if (!me.exec->setTensorAddress(me.in_name, c->buf[cur]) ||
-            !me.exec->setTensorAddress(me.out_name, c->buf[cur ^ 1])) {
-            c->set_error("setTensorAddress failed");
-            return AJI_ERR_ENGINE;
+// Grow an fp32 staging buffer to hold n elements.
+static bool ensure_f32(aji_ctx *c, CudaPtr *buf, size_t *have, size_t n)
+{
+    if (*buf && *have >= n)
+        return true;
+    void *p = nullptr;
+    if (cudaMalloc(&p, n * sizeof(float)) != cudaSuccess) {
+        c->set_error("cudaMalloc(%zu) failed for fp32 model I/O",
+                     n * sizeof(float));
+        return false;
+    }
+    buf->reset(p);
+    *have = n;
+    return true;
+}
+
+// Run one model from the fp16 tensor `in` into the fp16 tensor `out`. Models
+// with fp32 inputs/outputs are bound to fp32 staging buffers and cast around
+// the enqueue; binding the fp16 tensors to them directly is what turned their
+// output into noise.
+static int enqueue_model(aji_ctx *c, ModelEngine &me, void *in, void *out,
+                         cudaStream_t stream)
+{
+    void *bind_in = in, *bind_out = out;
+    size_t n_in = 0, n_out = 0;
+    if (me.in_fp32) {
+        n_in = tensor_elems(me.exec->getTensorShape(me.in_name));
+        if (!ensure_f32(c, &me.in32, &me.in32_elems, n_in))
+            return AJI_ERR_CUDA;
+        int err = aji_f16_to_f32(in, me.in32.get(), n_in, stream);
+        if (err) {
+            c->set_error("fp32 input cast failed: %s",
+                         cudaGetErrorString((cudaError_t)err));
+            return AJI_ERR_CUDA;
         }
-        if (!me.exec->enqueueV3(stream)) {
-            c->set_error("enqueueV3 failed");
-            return AJI_ERR_ENGINE;
-        }
-        cur ^= 1;
-        cw = c->out_w; ch = c->out_h;
-    } else {
-        for (const Step &st : c->steps) {
-            if (st.kind == Step::RESIZE) {
-                err = aji_run_resize(st.plan, c->buf[cur], c->buf[cur ^ 1],
-                                     stream);
-                if (err) {
-                    c->set_error("resize kernel failed: %s",
-                                 cudaGetErrorString((cudaError_t)err));
-                    return AJI_ERR_CUDA;
-                }
-            } else {
-                ModelEngine &me = c->engines[st.engine_idx];
-                if (!me.exec->setTensorAddress(me.in_name, c->buf[cur]) ||
-                    !me.exec->setTensorAddress(me.out_name, c->buf[cur ^ 1])) {
-                    c->set_error("setTensorAddress failed");
-                    return AJI_ERR_ENGINE;
-                }
-                if (!me.exec->enqueueV3(stream)) {
-                    c->set_error("enqueueV3 failed");
-                    return AJI_ERR_ENGINE;
-                }
-            }
-            cur ^= 1;
-            cw = st.out_w; ch = st.out_h;
+        bind_in = me.in32.get();
+    }
+    if (me.out_fp32) {
+        n_out = tensor_elems(me.exec->getTensorShape(me.out_name));
+        if (!ensure_f32(c, &me.out32, &me.out32_elems, n_out))
+            return AJI_ERR_CUDA;
+        bind_out = me.out32.get();
+    }
+    if (!me.exec->setTensorAddress(me.in_name, bind_in) ||
+        !me.exec->setTensorAddress(me.out_name, bind_out)) {
+        c->set_error("setTensorAddress failed");
+        return AJI_ERR_ENGINE;
+    }
+    if (!me.exec->enqueueV3(stream)) {
+        c->set_error("enqueueV3 failed");
+        return AJI_ERR_ENGINE;
+    }
+    if (me.out_fp32) {
+        int err = aji_f32_to_f16(me.out32.get(), out, n_out, stream);
+        if (err) {
+            c->set_error("fp32 output cast failed: %s",
+                         cudaGetErrorString((cudaError_t)err));
+            return AJI_ERR_CUDA;
         }
     }
+    return AJI_OK;
+}
 
-    if (out->format == AJI_FMT_YUV444P16) {
-        // full-resolution chroma: pure matrix + 16-bit quantize, no
+// Run steps [first, last) over the ping-pong buffers, starting in buf[*cur];
+// *cur/*cw/*ch track the current buffer and dims.
+static int run_steps(aji_ctx *c, size_t first, size_t last, int *cur,
+                     int *cw, int *ch, cudaStream_t stream)
+{
+    for (size_t i = first; i < last; i++) {
+        const Step &st = c->steps[i];
+        if (st.kind == Step::RESIZE) {
+            int err = aji_run_resize(st.plan, c->buf[*cur], c->buf[*cur ^ 1],
+                                     stream);
+            if (err) {
+                c->set_error("resize kernel failed: %s",
+                             cudaGetErrorString((cudaError_t)err));
+                return AJI_ERR_CUDA;
+            }
+        } else if (st.kind == Step::NATIVE) {
+            cudaError_t err = c->natives[st.engine_idx]->run(
+                c->buf[*cur], c->buf[*cur ^ 1], stream);
+            if (err != cudaSuccess) {
+                c->set_error("native kernels failed: %s", cudaGetErrorString(err));
+                return AJI_ERR_CUDA;
+            }
+        } else {
+            int err = enqueue_model(c, c->engines[st.engine_idx],
+                                    c->buf[*cur], c->buf[*cur ^ 1], stream);
+            if (err != AJI_OK)
+                return err;
+        }
+        *cur ^= 1;
+        *cw = st.out_w;
+        *ch = st.out_h;
+    }
+    return AJI_OK;
+}
+
+// fp16 NCHW RGB (cw x ch) in src -> the output frame, in the source's
+// matrix/range.
+static int run_post(aji_ctx *c, int matrix, int range, const void *src,
+                    int cw, int ch, const aji_frame *out, cudaStream_t stream)
+{
+    if (aji_format_is_444(out->format)) {
+        // full-resolution chroma: pure matrix + output-depth quantize, no
         // resampling and no plan (this exceeds the reference pipeline,
         // which always subsampled back to 4:2:0)
-        const aji_csp ocsp = aji_make_csp(AJI_FMT_YUV444P16, in->matrix,
-                                          in->range);
-        int err4 = aji_run_post444(cw, ch, c->buf[cur], &ocsp,
+        const aji_csp ocsp = aji_make_csp(out->format, matrix, range);
+        int err4 = aji_run_post444(out->format, cw, ch, src, &ocsp,
                                    out->plane[0], out->stride[0],
                                    out->plane[1], out->stride[1],
                                    out->plane[2], out->stride[2], stream);
@@ -1744,12 +2210,12 @@ static int run_chain(aji_ctx *c, const aji_frame *in, const aji_frame *out,
     }
 
     // Quantize to the OUTPUT format's depth/range (NV12 8-bit vs P010 10-bit),
-    // not the input's — `csp` above is the input format's, used by the pre
-    // kernel. Same matrix/range as the input (the model preserves them).
-    const aji_csp ocsp = aji_make_csp(out->format, in->matrix, in->range);
-    err = aji_run_post(c->post_plan, c->buf[cur], &ocsp,
-                       out->plane[0], out->stride[0], out->plane[1],
-                       out->stride[1], stream);
+    // not the input's. Same matrix/range as the input (the model preserves
+    // them).
+    const aji_csp ocsp = aji_make_csp(out->format, matrix, range);
+    int err = aji_run_post(c->post_plan, src, &ocsp,
+                           out->plane[0], out->stride[0], out->plane[1],
+                           out->stride[1], stream);
     if (err) {
         c->set_error("post-kernel failed: %s", cudaGetErrorString((cudaError_t)err));
         return AJI_ERR_CUDA;
@@ -1757,9 +2223,374 @@ static int run_chain(aji_ctx *c, const aji_frame *in, const aji_frame *out,
     return AJI_OK;
 }
 
+// The chain body: pre -> (model/resize steps) -> post, launched on `stream`
+// against whatever plane pointers the frame descriptors carry (real frames
+// on the plain path, stable staging buffers on the graph path). Everything
+// in here must be capture-safe once warm: allocations only happen on plan
+// key changes, which a warmup run performs before any capture.
+static int run_chain(aji_ctx *c, const aji_frame *in, const aji_frame *out,
+                     cudaStream_t stream)
+{
+    int cur = 0;
+    int err = run_pre(c, in, c->buf[cur], stream);
+    if (err != AJI_OK)
+        return err;
+
+    int cw = in->width, ch = in->height;
+
+    if (!c->conf_mode) {
+        err = enqueue_model(c, c->direct, c->buf[cur], c->buf[cur ^ 1], stream);
+        if (err != AJI_OK)
+            return err;
+        cur ^= 1;
+        cw = c->out_w; ch = c->out_h;
+    } else {
+        err = run_steps(c, 0, c->steps.size(), &cur, &cw, &ch, stream);
+        if (err != AJI_OK)
+            return err;
+    }
+    return run_post(c, in->matrix, in->range, c->buf[cur], cw, ch, out,
+                    stream);
+}
+
+// Frame format/dims checks for the temporal calls (aji_infer's rules).
+static int check_frame(aji_ctx *c, const aji_frame *f, bool input)
+{
+    if (f->format != AJI_FMT_NV12 && f->format != AJI_FMT_P010 &&
+        !aji_format_is_444(f->format)) {
+        c->set_error("unsupported %s format %d (nv12/p010/planar 444)",
+                     input ? "input" : "output", f->format);
+        return AJI_ERR_FORMAT;
+    }
+    const int w = input ? c->in_w : c->out_w;
+    const int h = input ? c->in_h : c->out_h;
+    if (f->width != w || f->height != h) {
+        c->set_error("%s dims %dx%d do not match configured %dx%d",
+                     input ? "input" : "output", f->width, f->height, w, h);
+        return AJI_ERR_SHAPE;
+    }
+    return AJI_OK;
+}
+
+extern "C" AJI_EXPORT int aji_temporal_radius(aji_ctx *c)
+{
+    return (c && c->active && c->temporal.enabled) ? c->temporal.r : 0;
+}
+
+extern "C" AJI_EXPORT void aji_temporal_reset(aji_ctx *c)
+{
+    if (c && c->temporal.enabled)
+        for (auto &T : c->temporal.st)
+            std::fill(T.seq.begin(), T.seq.end(), -1);
+}
+
+static int temporal_slot(aji_ctx *c, size_t lv, int64_t seq)
+{
+    auto &T = c->temporal.st[lv];
+    if (seq < 0)
+        return -1;
+    const int slot = (int)(seq % T.nslots);
+    return T.seq[slot] == seq ? slot : -1;
+}
+
+static void *temporal_frame(aji_ctx *c, size_t lv, int slot)
+{
+    auto &T = c->temporal.st[lv];
+    return (char *)T.ring + (size_t)slot * 3 * T.w * T.h * 2;
+}
+
+// Store the frame in src (the stage's ring frame dims) as `seq` in stage
+// lv's ring and record its scene-change metric against seq-1, if held.
+static int temporal_store(aji_ctx *c, size_t lv, const void *src,
+                          int64_t seq, int matrix, int range,
+                          cudaStream_t stream)
+{
+    auto &T = c->temporal.st[lv];
+    const int slot = (int)(seq % T.nslots);
+    void *dst = temporal_frame(c, lv, slot);
+    if (cudaMemcpyAsync(dst, src, (size_t)3 * T.w * T.h * 2,
+                        cudaMemcpyDeviceToDevice, stream) != cudaSuccess) {
+        c->set_error("temporal ingest copy failed");
+        return AJI_ERR_CUDA;
+    }
+    // scene-change metric against the previous frame, if held
+    cudaMemsetAsync(&T.diff[slot], 0, sizeof(float), stream);
+    const int prev = temporal_slot(c, lv, seq - 1);
+    if (prev >= 0) {
+        int err = aji_rgb_diff(temporal_frame(c, lv, prev), dst, T.w, T.h,
+                               &T.diff[slot], stream);
+        if (err) {
+            c->set_error("temporal diff kernel failed: %s",
+                         cudaGetErrorString((cudaError_t)err));
+            return AJI_ERR_CUDA;
+        }
+    }
+    T.seq[slot] = seq;
+    T.gen[slot] = c->temporal.gen_next++;
+    T.matrix[slot] = matrix;
+    T.range[slot] = range;
+    return AJI_OK;
+}
+
+extern "C" AJI_EXPORT int aji_ingest(aji_ctx *c, const aji_frame *in,
+                                     uint64_t seq, void *cu_stream)
+{
+    if (!c || !in)
+        return AJI_ERR;
+    auto &TT = c->temporal;
+    if (!c->active || !TT.enabled) {
+        c->set_error("aji_ingest without an active temporal configuration");
+        return AJI_ERR;
+    }
+    if (seq > (uint64_t)INT64_MAX)
+        return AJI_ERR;
+    int err = check_frame(c, in, true);
+    if (err != AJI_OK)
+        return err;
+    if (temporal_slot(c, 0, (int64_t)seq) >= 0)
+        return AJI_OK;  // already held
+
+    CtxGuard guard(c->cu_ctx);
+    if (!guard.ok) {
+        c->set_error("cuCtxPushCurrent failed");
+        return AJI_ERR_CUDA;
+    }
+    cudaStream_t stream = (cudaStream_t)cu_stream;
+
+    // the steps before the first temporal model, once per source frame
+    int cur = 0, cw = in->width, ch = in->height;
+    err = run_pre(c, in, c->buf[cur], stream);
+    if (err == AJI_OK)
+        err = run_steps(c, 0, TT.st[0].step_idx, &cur, &cw, &ch, stream);
+    if (err != AJI_OK)
+        return err;
+    TT.ingests++;
+    return temporal_store(c, 0, c->buf[cur], (int64_t)seq, in->matrix,
+                          in->range, stream);
+}
+
+// Run stage lv's model on the window around `center` (which its ring
+// holds) and crop the output into buf[0]. Window frames that are not held
+// (stream start, after a reset, end of stream) or lie across a scene cut
+// from the center are replaced by the nearest frame on the center's side;
+// a cut pointer exists only between two consecutive held frames.
+static int run_temporal_stage(aji_ctx *c, size_t lv, int64_t center,
+                              int cslot, cudaStream_t stream)
+{
+    auto &T = c->temporal.st[lv];
+    aji_gather_args args = {};
+    int slots[AJI_TEMPORAL_MAX];
+    bool held[AJI_TEMPORAL_MAX];
+    slots[T.r] = cslot;
+    held[T.r] = true;
+    for (int dir = -1; dir <= 1; dir += 2) {
+        bool clamped = false;
+        for (int k = 1; k <= T.r; k++) {
+            const int j = T.r + dir * k;
+            const int s = clamped ? -1 : temporal_slot(c, lv, center + dir * k);
+            clamped = s < 0;
+            slots[j] = clamped ? slots[j - dir] : s;
+            held[j] = !clamped;
+        }
+    }
+    for (int j = 0; j < T.t; j++) {
+        args.src[j] = temporal_frame(c, lv, slots[j]);
+        if (j + 1 < T.t && held[j] && held[j + 1])
+            args.cut[j] = &T.diff[slots[j + 1]];
+    }
+    const Step &st = c->steps[T.step_idx];
+    if (T.sel) {
+        // Per-frame work kept across windows: each window frame not in the
+        // model's cache is padded (into in_tensor's first frame) and encoded
+        // into an entry no frame of this window holds; the device then picks
+        // each position's entry under the gather's scene-cut rule.
+        aji_select_args sa = {};
+        for (int j = 0; j < T.t; j++) {
+            const uint64_t g = T.gen[slots[j]];
+            int e = -1;
+            for (int k = 0; k < (int)T.cgen.size() && e < 0; k++)
+                if (T.cgen[k] == g)
+                    e = k;
+            if (e < 0) {
+                uint64_t oldest = UINT64_MAX;
+                for (int k = 0; k < (int)T.cgen.size(); k++) {
+                    bool used = false;
+                    for (int i = 0; i < T.t; i++)
+                        used = used || T.cgen[k] == T.gen[slots[i]];
+                    if (!used && T.cgen[k] < oldest) {
+                        oldest = T.cgen[k];
+                        e = k;
+                    }
+                }
+                aji_gather_args one = {};
+                one.src[0] = args.src[j];
+                int err = aji_temporal_gather(&one, 1, 0.0f, T.w, T.h, T.pw,
+                                              T.ph, T.in_tensor, stream);
+                if (err) {
+                    c->set_error("temporal gather kernel failed: %s",
+                                 cudaGetErrorString((cudaError_t)err));
+                    return AJI_ERR_CUDA;
+                }
+                const cudaError_t ce = T.native->encode(e, T.in_tensor, stream);
+                if (ce != cudaSuccess) {
+                    c->set_error("native kernels failed: %s", cudaGetErrorString(ce));
+                    return AJI_ERR_CUDA;
+                }
+                T.cgen[e] = g;
+                c->temporal.encodes++;
+            }
+            sa.ent[j] = e;
+            sa.cut[j] = args.cut[j];
+        }
+        int err = aji_temporal_select(&sa, T.t, T.threshold, T.w, T.h, T.sel,
+                                      stream);
+        if (err) {
+            c->set_error("temporal select kernel failed: %s",
+                         cudaGetErrorString((cudaError_t)err));
+            return AJI_ERR_CUDA;
+        }
+        const cudaError_t e = T.native->run_cached(T.sel, T.out_tensor, stream);
+        if (e != cudaSuccess) {
+            c->set_error("native kernels failed: %s", cudaGetErrorString(e));
+            return AJI_ERR_CUDA;
+        }
+    } else {
+    int err = aji_temporal_gather(&args, T.t, T.threshold, T.w, T.h, T.pw,
+                                  T.ph, T.in_tensor, stream);
+    if (err) {
+        c->set_error("temporal gather kernel failed: %s",
+                     cudaGetErrorString((cudaError_t)err));
+        return AJI_ERR_CUDA;
+    }
+
+    if (T.native) {
+        const cudaError_t e = T.native->run(T.in_tensor, T.out_tensor, stream);
+        if (e != cudaSuccess) {
+            c->set_error("native kernels failed: %s", cudaGetErrorString(e));
+            return AJI_ERR_CUDA;
+        }
+    } else {
+        ModelEngine &me = c->engines[st.engine_idx];
+        if (!me.exec->setTensorAddress(me.in_name, T.in_tensor) ||
+            !me.exec->setTensorAddress(me.out_name, T.out_tensor)) {
+            c->set_error("setTensorAddress failed");
+            return AJI_ERR_ENGINE;
+        }
+        if (!me.exec->enqueueV3(stream)) {
+            c->set_error("enqueueV3 failed");
+            return AJI_ERR_ENGINE;
+        }
+    }
+    }
+    T.runs++;
+
+    // crop the padded model output into the chain buffer
+    const size_t splane = (size_t)T.pow * T.poh * 2;
+    const size_t dplane = (size_t)T.ow * T.oh * 2;
+    for (int pl = 0; pl < 3; pl++) {
+        if (cudaMemcpy2DAsync((char *)c->buf[0] + pl * dplane,
+                              (size_t)T.ow * 2,
+                              (char *)T.out_tensor + pl * splane,
+                              (size_t)T.pow * 2, (size_t)T.ow * 2, T.oh,
+                              cudaMemcpyDeviceToDevice, stream) !=
+            cudaSuccess) {
+            c->set_error("temporal crop copy failed");
+            return AJI_ERR_CUDA;
+        }
+    }
+    return AJI_OK;
+}
+
+// Make stage lv's ring hold frame p if it can: run stage lv-1 on its window
+// around p (making those frames held first, oldest first) and the steps
+// between the two stages. A frame is computed once and then served from the
+// ring. Not possible when the source frame was never ingested (before the
+// stream start, past its end, a gap, or after a reset): the frame stays
+// absent and windows clamp around it.
+static int temporal_ensure(aji_ctx *c, size_t lv, int64_t p,
+                           cudaStream_t stream)
+{
+    if (p < 0 || temporal_slot(c, lv, p) >= 0 || lv == 0)
+        return AJI_OK;
+    const auto &S = c->temporal.st[lv - 1];
+    for (int64_t q = p - S.r; q <= p + S.r; q++) {
+        int err = temporal_ensure(c, lv - 1, q, stream);
+        if (err != AJI_OK)
+            return err;
+    }
+    const int cslot = temporal_slot(c, lv - 1, p);
+    if (cslot < 0)
+        return AJI_OK;
+    int err = run_temporal_stage(c, lv - 1, p, cslot, stream);
+    if (err != AJI_OK)
+        return err;
+    int cur = 0, cw = S.ow, ch = S.oh;
+    err = run_steps(c, S.step_idx + 1, c->temporal.st[lv].step_idx, &cur,
+                    &cw, &ch, stream);
+    if (err != AJI_OK)
+        return err;
+    return temporal_store(c, lv, c->buf[cur], p, S.matrix[cslot],
+                          S.range[cslot], stream);
+}
+
+extern "C" AJI_EXPORT int aji_infer_seq(aji_ctx *c, uint64_t seq,
+                                        const aji_frame *out, void *cu_stream)
+{
+    if (!c || !out)
+        return AJI_ERR;
+    auto &TT = c->temporal;
+    if (!c->active || !TT.enabled) {
+        c->set_error("aji_infer_seq without an active temporal configuration");
+        return AJI_ERR;
+    }
+    int err = check_frame(c, out, false);
+    if (err != AJI_OK)
+        return err;
+    const int64_t center = (int64_t)seq;
+    if (seq > (uint64_t)INT64_MAX || temporal_slot(c, 0, center) < 0) {
+        c->set_error("aji_infer_seq: frame %llu was not ingested",
+                     (unsigned long long)seq);
+        return AJI_ERR;
+    }
+
+    CtxGuard guard(c->cu_ctx);
+    if (!guard.ok) {
+        c->set_error("cuCtxPushCurrent failed");
+        return AJI_ERR_CUDA;
+    }
+    cudaStream_t stream = (cudaStream_t)cu_stream;
+
+    // stacked temporal models: bring the last stage's window up to date
+    const size_t last = TT.st.size() - 1;
+    const auto &T = TT.st[last];
+    for (int64_t q = center - T.r; last > 0 && q <= center + T.r; q++) {
+        err = temporal_ensure(c, last, q, stream);
+        if (err != AJI_OK)
+            return err;
+    }
+    const int cslot = temporal_slot(c, last, center);
+    if (cslot < 0) {
+        c->set_error("aji_infer_seq: frame %llu is not available",
+                     (unsigned long long)seq);
+        return AJI_ERR;
+    }
+
+    err = run_temporal_stage(c, last, center, cslot, stream);
+    if (err != AJI_OK)
+        return err;
+    int cur = 0;
+    int cw = T.ow, ch = T.oh;
+    err = run_steps(c, T.step_idx + 1, c->steps.size(), &cur, &cw, &ch,
+                    stream);
+    if (err != AJI_OK)
+        return err;
+    return run_post(c, T.matrix[cslot], T.range[cslot], c->buf[cur], cw, ch,
+                    out, stream);
+}
+
 extern "C" AJI_EXPORT int aji_pre_resize(aji_ctx *c, int *work_w, int *work_h)
 {
-    if (!c || !c->has_pre_resize)
+    if (!c || !c->active || !c->rife.enabled || !c->has_pre_resize)
         return 0;
     if (work_w)
         *work_w = c->work_w;
@@ -1767,6 +2598,96 @@ extern "C" AJI_EXPORT int aji_pre_resize(aji_ctx *c, int *work_w, int *work_h)
         *work_h = c->work_h;
     return 1;
 }
+
+namespace {
+
+// in -> out (same format) through fp16 RGB: the pre kernel into b0, the
+// Spline36 resize plan rplan into b1, the post kernel out, as the chain's own
+// resize steps do. *pre_plan / *post_plan (keyed by pre_key / post_key) are
+// rebuilt when the frame's format, size or siting changes. Context pushed;
+// `what` names the step in errors.
+int resize_through_rgb(aji_ctx *c, const aji_frame *in, const aji_frame *out,
+                       cudaStream_t stream, aji_plan *rplan, void *b0, void *b1,
+                       aji_plan **pre_plan, int pre_key[4], aji_plan **post_plan,
+                       int post_key[4], const char *what)
+{
+    const aji_csp csp = make_csp(in);
+    const bool in444 = aji_format_is_444(in->format);
+    if (!in444) {
+        const int pkey[4] = {in->format, in->width, in->height, in->siting};
+        if (!*pre_plan || memcmp(pkey, pre_key, sizeof(pkey)) != 0) {
+            aji_plan_destroy(*pre_plan);
+            *pre_plan = aji_pre_plan_create(in->format, in->width,
+                                            in->height, in->siting,
+                                            AJI_FILTER_SPLINE36);
+            if (!*pre_plan) {
+                c->set_error("%s pre plan allocation failed", what);
+                return AJI_ERR_CUDA;
+            }
+            memcpy(pre_key, pkey, sizeof(pkey));
+        }
+    }
+
+    int err = in444
+        ? aji_run_pre444(in->width, in->height, in->plane[0], in->stride[0],
+                         in->plane[1], in->stride[1], in->plane[2],
+                         in->stride[2], &csp, b0, stream)
+        : aji_run_pre(*pre_plan, in->plane[0], in->stride[0],
+                      in->plane[1], in->stride[1], &csp, b0, stream);
+    if (err) {
+        c->set_error("%s pre-kernel failed: %s", what,
+                     cudaGetErrorString((cudaError_t)err));
+        return AJI_ERR_CUDA;
+    }
+
+    err = aji_run_resize(rplan, b0, b1, stream);
+    if (err) {
+        c->set_error("%s kernel failed: %s", what,
+                     cudaGetErrorString((cudaError_t)err));
+        return AJI_ERR_CUDA;
+    }
+
+    if (aji_format_is_444(out->format)) {
+        const aji_csp ocsp = aji_make_csp(out->format, in->matrix,
+                                          in->range);
+        int err4 = aji_run_post444(out->format, out->width, out->height, b1, &ocsp,
+                                   out->plane[0], out->stride[0],
+                                   out->plane[1], out->stride[1],
+                                   out->plane[2], out->stride[2], stream);
+        if (err4) {
+            c->set_error("%s post444 kernel failed: %s", what,
+                         cudaGetErrorString((cudaError_t)err4));
+            return AJI_ERR_CUDA;
+        }
+        return AJI_OK;
+    }
+
+    const int qkey[4] = {out->format, out->width, out->height, AJI_SITING_LEFT};
+    if (!*post_plan || memcmp(qkey, post_key, sizeof(qkey)) != 0) {
+        aji_plan_destroy(*post_plan);
+        *post_plan = aji_post_plan_create(out->format, out->width,
+                                          out->height, AJI_SITING_LEFT,
+                                          AJI_FILTER_SPLINE36);
+        if (!*post_plan) {
+            c->set_error("%s post plan allocation failed", what);
+            return AJI_ERR_CUDA;
+        }
+        memcpy(post_key, qkey, sizeof(qkey));
+    }
+
+    const aji_csp ocsp = aji_make_csp(out->format, in->matrix, in->range);
+    err = aji_run_post(*post_plan, b1, &ocsp,
+                       out->plane[0], out->stride[0], out->plane[1],
+                       out->stride[1], stream);
+    if (err) {
+        c->set_error("%s post-kernel failed: %s", what,
+                     cudaGetErrorString((cudaError_t)err));
+        return AJI_ERR_CUDA;
+    }
+    return AJI_OK;
+}
+
+} // namespace
 
 // Downscale one source-resolution frame to the work resolution (the rife-first
 // pre-RIFE step), reusing the pre -> resize -> post kernels over c->buf with
@@ -1782,7 +2703,7 @@ extern "C" AJI_EXPORT int aji_resize(aji_ctx *c, const aji_frame *in,
         return AJI_ERR;
     }
     if (in->format != AJI_FMT_NV12 && in->format != AJI_FMT_P010 &&
-        in->format != AJI_FMT_YUV444P16) {
+        !aji_format_is_444(in->format)) {
         c->set_error("unsupported input format %d", in->format);
         return AJI_ERR_FORMAT;
     }
@@ -1804,81 +2725,128 @@ extern "C" AJI_EXPORT int aji_resize(aji_ctx *c, const aji_frame *in,
         c->set_error("cuCtxPushCurrent failed");
         return AJI_ERR_CUDA;
     }
+    return resize_through_rgb(c, in, out, (cudaStream_t)cu_stream,
+                              c->pre_resize_plan, c->buf[0], c->buf[1],
+                              &c->pr_pre_plan, c->pr_pre_key, &c->pr_post_plan,
+                              c->pr_post_key, "pre-resize");
+}
+
+extern "C" AJI_EXPORT int aji_resize_frame(aji_ctx *c, const aji_frame *in,
+                                           const aji_frame *out, void *cu_stream)
+{
+    if (!c || !in || !out)
+        return AJI_ERR;
+    if (in->format != AJI_FMT_NV12 && in->format != AJI_FMT_P010 &&
+        !aji_format_is_444(in->format)) {
+        c->set_error("unsupported input format %d", in->format);
+        return AJI_ERR_FORMAT;
+    }
+    if (out->format != in->format) {
+        c->set_error("aji_resize_frame requires matching in/out formats");
+        return AJI_ERR_FORMAT;
+    }
+    if (in->width < 1 || in->height < 1 || out->width < 1 || out->height < 1) {
+        c->set_error("aji_resize_frame dims %dx%d->%dx%d", in->width,
+                     in->height, out->width, out->height);
+        return AJI_ERR_SHAPE;
+    }
+
+    CtxGuard guard(c->cu_ctx);
+    if (!guard.ok) {
+        c->set_error("cuCtxPushCurrent failed");
+        return AJI_ERR_CUDA;
+    }
+    const int rkey[4] = {in->width, in->height, out->width, out->height};
+    if (!c->fr_resize_plan || memcmp(rkey, c->fr_resize_key, sizeof(rkey)) != 0) {
+        aji_plan_destroy(c->fr_resize_plan);
+        c->fr_resize_plan = aji_resize_plan_create(in->width, in->height,
+                                                   out->width, out->height);
+        if (!c->fr_resize_plan) {
+            c->set_error("final resize plan allocation failed");
+            return AJI_ERR_CUDA;
+        }
+        memcpy(c->fr_resize_key, rkey, sizeof(rkey));
+    }
+    // fp16 NCHW RGB at each end
+    const size_t need[2] = {(size_t)3 * in->width * in->height * 2,
+                            (size_t)3 * out->width * out->height * 2};
+    for (int i = 0; i < 2; i++) {
+        if (c->fr_buf[i] && c->fr_buf_bytes[i] >= need[i])
+            continue;
+        cudaFree(c->fr_buf[i]);
+        c->fr_buf[i] = nullptr;
+        c->fr_buf_bytes[i] = 0;
+        if (cudaMalloc(&c->fr_buf[i], need[i]) != cudaSuccess) {
+            cudaGetLastError();
+            c->set_error("cudaMalloc(%zu) failed for the final resize", need[i]);
+            return AJI_ERR_CUDA;
+        }
+        c->fr_buf_bytes[i] = need[i];
+    }
+    return resize_through_rgb(c, in, out, (cudaStream_t)cu_stream,
+                              c->fr_resize_plan, c->fr_buf[0], c->fr_buf[1],
+                              &c->fr_pre_plan, c->fr_pre_key, &c->fr_post_plan,
+                              c->fr_post_key, "final resize");
+}
+
+// Held-frame reuse (aji_encode): tile and region differences of two frames,
+// read back on the caller's stream (its own, apart from the chain's), so
+// this synchronizes like aji_infer_rife's scene check. Its accumulators are
+// its own, so it never touches chain state.
+extern "C" AJI_EXPORT int aji_frame_diff(aji_ctx *c, const aji_frame *a,
+                                         const aji_frame *b,
+                                         aji_frame_diff_result *out,
+                                         void *cu_stream)
+{
+    if (!c || !a || !b || !out)
+        return AJI_ERR;
+    if (a->format != AJI_FMT_NV12 && a->format != AJI_FMT_P010 &&
+        !aji_format_is_444(a->format)) {
+        c->set_error("aji_frame_diff: unsupported format %d", a->format);
+        return AJI_ERR_FORMAT;
+    }
+    if (b->format != a->format) {
+        c->set_error("aji_frame_diff requires matching formats");
+        return AJI_ERR_FORMAT;
+    }
+    if (a->width < 1 || a->height < 1 || b->width != a->width ||
+        b->height != a->height) {
+        c->set_error("aji_frame_diff dims %dx%d vs %dx%d", a->width,
+                     a->height, b->width, b->height);
+        return AJI_ERR_SHAPE;
+    }
+
+    CtxGuard guard(c->cu_ctx);
+    if (!guard.ok) {
+        c->set_error("cuCtxPushCurrent failed");
+        return AJI_ERR_CUDA;
+    }
+    if (!c->fd_acc) {
+        if (cudaMalloc(&c->fd_acc, AJI_FRAME_DIFF_ACC_BYTES) != cudaSuccess ||
+            cudaMallocHost(&c->fd_host, AJI_FRAME_DIFF_ACC_BYTES) != cudaSuccess) {
+            cudaGetLastError();
+            cudaFree(c->fd_acc);
+            c->fd_acc = nullptr;
+            c->set_error("aji_frame_diff: allocation failed");
+            return AJI_ERR_CUDA;
+        }
+    }
     cudaStream_t stream = (cudaStream_t)cu_stream;
-
-    const aji_csp csp = make_csp(in);
-    const bool in444 = in->format == AJI_FMT_YUV444P16;
-    if (!in444) {
-        const int pkey[4] = {in->format, in->width, in->height, in->siting};
-        if (!c->pr_pre_plan || memcmp(pkey, c->pr_pre_key, sizeof(pkey)) != 0) {
-            aji_plan_destroy(c->pr_pre_plan);
-            c->pr_pre_plan = aji_pre_plan_create(in->format, in->width,
-                                                 in->height, in->siting,
-                                                 AJI_FILTER_SPLINE36);
-            if (!c->pr_pre_plan) {
-                c->set_error("pre-resize pre plan allocation failed");
-                return AJI_ERR_CUDA;
-            }
-            memcpy(c->pr_pre_key, pkey, sizeof(pkey));
-        }
-    }
-
-    int err = in444
-        ? aji_run_pre444(in->width, in->height, in->plane[0], in->stride[0],
-                         in->plane[1], in->stride[1], in->plane[2],
-                         in->stride[2], &csp, c->buf[0], stream)
-        : aji_run_pre(c->pr_pre_plan, in->plane[0], in->stride[0],
-                      in->plane[1], in->stride[1], &csp, c->buf[0], stream);
+    int err = aji_frame_diff_launch(a, b, c->fd_acc, stream);
     if (err) {
-        c->set_error("pre-resize pre-kernel failed: %s",
-                     cudaGetErrorString((cudaError_t)err));
+        c->set_error("aji_frame_diff kernels failed: %s",
+                     err < 0 ? "bad frames"
+                             : cudaGetErrorString((cudaError_t)err));
         return AJI_ERR_CUDA;
     }
-
-    err = aji_run_resize(c->pre_resize_plan, c->buf[0], c->buf[1], stream);
-    if (err) {
-        c->set_error("pre-resize kernel failed: %s",
-                     cudaGetErrorString((cudaError_t)err));
+    if (cudaMemcpyAsync(c->fd_host, c->fd_acc, AJI_FRAME_DIFF_ACC_BYTES,
+                        cudaMemcpyDeviceToHost, stream) != cudaSuccess ||
+        cudaStreamSynchronize(stream) != cudaSuccess) {
+        cudaGetLastError();
+        c->set_error("aji_frame_diff readback failed");
         return AJI_ERR_CUDA;
     }
-
-    if (out->format == AJI_FMT_YUV444P16) {
-        const aji_csp ocsp = aji_make_csp(AJI_FMT_YUV444P16, in->matrix,
-                                          in->range);
-        int err4 = aji_run_post444(c->work_w, c->work_h, c->buf[1], &ocsp,
-                                   out->plane[0], out->stride[0],
-                                   out->plane[1], out->stride[1],
-                                   out->plane[2], out->stride[2], stream);
-        if (err4) {
-            c->set_error("pre-resize post444 kernel failed: %s",
-                         cudaGetErrorString((cudaError_t)err4));
-            return AJI_ERR_CUDA;
-        }
-        return AJI_OK;
-    }
-
-    const int qkey[4] = {out->format, c->work_w, c->work_h, AJI_SITING_LEFT};
-    if (!c->pr_post_plan || memcmp(qkey, c->pr_post_key, sizeof(qkey)) != 0) {
-        aji_plan_destroy(c->pr_post_plan);
-        c->pr_post_plan = aji_post_plan_create(out->format, c->work_w,
-                                               c->work_h, AJI_SITING_LEFT,
-                                               AJI_FILTER_SPLINE36);
-        if (!c->pr_post_plan) {
-            c->set_error("pre-resize post plan allocation failed");
-            return AJI_ERR_CUDA;
-        }
-        memcpy(c->pr_post_key, qkey, sizeof(qkey));
-    }
-
-    const aji_csp ocsp = aji_make_csp(out->format, in->matrix, in->range);
-    err = aji_run_post(c->pr_post_plan, c->buf[1], &ocsp,
-                       out->plane[0], out->stride[0], out->plane[1],
-                       out->stride[1], stream);
-    if (err) {
-        c->set_error("pre-resize post-kernel failed: %s",
-                     cudaGetErrorString((cudaError_t)err));
-        return AJI_ERR_CUDA;
-    }
+    aji_frame_diff_finish(a, c->fd_host, out);
     return AJI_OK;
 }
 
@@ -1967,15 +2935,30 @@ extern "C" AJI_EXPORT int aji_scale_factor(aji_ctx *c)
 
 extern "C" AJI_EXPORT int aji_poll(aji_ctx *c)
 {
-    if (!c || !c->build_done_flag.exchange(0))
+    if (!c || !c->build.done_flag.exchange(0))
         return 0;
-    if (c->build_thread.joinable())
-        c->build_thread.join();
-    if (!c->build_ok.load()) {
-        c->failed_builds.insert(c->build_epath);
-        c->verbose("background engine build failed: %s (see .build.log)",
-                   c->build_epath.c_str());
+    if (c->build.thread.joinable())
+        c->build.thread.join();
+#ifdef AJI_TRTRTX
+    if (c->build_warm_only) {
+        // ok or not: the caller-thread load comes next either way and
+        // reports a real problem (the warm log has the worker's view)
+        c->warmed.insert(c->build.epath);
+        if (!c->build.ok.load())
+            c->verbose("background engine warm-up failed: %s (see .warm.log)",
+                       c->build.epath.c_str());
+        return 1;
     }
+#endif
+    if (!c->build.ok.load()) {
+        c->failed_builds.insert(c->build.epath);
+        c->verbose("background engine build failed: %s (see .build.log)",
+                   c->build.epath.c_str());
+    }
+#ifdef AJI_TRTRTX
+    else
+        c->built_engines.insert(c->build.epath);
+#endif
     return 1;  // reconfigure either way; failures latch to passthrough
 }
 
@@ -1995,11 +2978,55 @@ extern "C" AJI_EXPORT int aji_rife_before_upscale(aji_ctx *c)
     return (c && c->rife.enabled && c->rife.before_upscale) ? 1 : 0;
 }
 
+extern "C" AJI_EXPORT int aji_rife_enhanced_scene(aji_ctx *c)
+{
+    return c && c->rife.enabled && c->rife.scene_detect_enhanced;
+}
+
 extern "C" AJI_EXPORT int aji_infer_rife(aji_ctx *c, const aji_frame *a,
                                          const aji_frame *b, double t,
                                          const aji_frame *out, void *cu_stream)
 {
-    if (!c || !a || !b || !out)
+    return aji_infer_rife_with_scene(c, a, b, t, out, cu_stream, -1);
+}
+
+extern "C" AJI_EXPORT int aji_rife_scene_supported(aji_ctx *c)
+{
+    return c != nullptr;
+}
+
+static int rife_infer(aji_ctx *c, const aji_frame *a, int64_t a_id, const aji_frame *b, int64_t b_id, double t,
+                      const aji_frame *out, void *cu_stream, int scene);
+
+extern "C" AJI_EXPORT int aji_infer_rife_with_scene(aji_ctx *c, const aji_frame *a,
+                                         const aji_frame *b, double t,
+                                         const aji_frame *out, void *cu_stream,
+                                         int scene)
+{
+    return rife_infer(c, a, -1, b, -1, t, out, cu_stream, scene);
+}
+
+extern "C" AJI_EXPORT int aji_rife_ids_supported(aji_ctx *c)
+{
+    return c != nullptr;
+}
+
+extern "C" AJI_EXPORT int aji_infer_rife_ids(aji_ctx *c, const aji_frame *a, int64_t a_id,
+                                             const aji_frame *b, int64_t b_id, double t,
+                                             const aji_frame *out, void *cu_stream, int scene)
+{
+    // AJI_RIFE_IDS=0: ignore the ids (A/B checks; every frame converted and encoded as without them)
+    static const bool use = [] {
+        const char *v = getenv("AJI_RIFE_IDS");
+        return !v || atoi(v) != 0;
+    }();
+    return use ? rife_infer(c, a, a_id, b, b_id, t, out, cu_stream, scene) : rife_infer(c, a, -1, b, -1, t, out, cu_stream, scene);
+}
+
+static int rife_infer(aji_ctx *c, const aji_frame *a, int64_t a_id, const aji_frame *b, int64_t b_id, double t,
+                      const aji_frame *out, void *cu_stream, int scene)
+{
+    if (!c || !a || !b || !out || scene < -1 || scene > 1)
         return AJI_ERR;
     auto &R = c->rife;
     if (!R.enabled) {
@@ -2008,8 +3035,8 @@ extern "C" AJI_EXPORT int aji_infer_rife(aji_ctx *c, const aji_frame *a,
     }
     if (a->format != b->format || a->format != out->format ||
         (a->format != AJI_FMT_NV12 && a->format != AJI_FMT_P010 &&
-         a->format != AJI_FMT_YUV444P16)) {
-        c->set_error("rife frame formats must match (nv12/p010/yuv444p16)");
+         !aji_format_is_444(a->format))) {
+        c->set_error("rife frame formats must match (nv12/p010/planar 444)");
         return AJI_ERR_FORMAT;
     }
     if (a->width != R.w || a->height != R.h || b->width != R.w ||
@@ -2019,6 +3046,9 @@ extern "C" AJI_EXPORT int aji_infer_rife(aji_ctx *c, const aji_frame *a,
         return AJI_ERR_SHAPE;
     }
 
+    if (scene == 1)
+        return AJI_SCENE;
+
     CtxGuard guard(c->cu_ctx);
     if (!guard.ok) {
         c->set_error("cuCtxPushCurrent failed");
@@ -2026,7 +3056,7 @@ extern "C" AJI_EXPORT int aji_infer_rife(aji_ctx *c, const aji_frame *a,
     }
     cudaStream_t stream = (cudaStream_t)cu_stream;
     const int fmt = a->format;
-    const bool f444 = fmt == AJI_FMT_YUV444P16;
+    const bool f444 = aji_format_is_444(fmt);
     const int bpp = fmt == AJI_FMT_NV12 ? 1 : 2;
     const size_t prow = (size_t)R.pw * bpp;
     const size_t py = prow * R.ph;
@@ -2077,28 +3107,40 @@ extern "C" AJI_EXPORT int aji_infer_rife(aji_ctx *c, const aji_frame *a,
         R.format = fmt;
     }
 
-    // scene detection on the unpadded luma (misc.SCDetect's metric)
-    cudaMemsetAsync(R.scd, 0, sizeof(float), stream);
-    int err = aji_scd_diff(fmt, a->plane[0], a->stride[0], b->plane[0],
-                           b->stride[0], R.w, R.h, R.scd, stream);
-    if (err) {
-        c->set_error("scd kernel failed: %s",
-                     cudaGetErrorString((cudaError_t)err));
-        return AJI_ERR_CUDA;
+    int err = 0;
+    if (scene < 0) {
+        // scene detection on the unpadded luma (misc.SCDetect's metric)
+        cudaMemsetAsync(R.scd, 0, sizeof(float), stream);
+        err = aji_scd_diff(fmt, a->plane[0], a->stride[0], b->plane[0],
+                               b->stride[0], R.w, R.h, R.scd, stream);
+        if (err) {
+            c->set_error("scd kernel failed: %s",
+                         cudaGetErrorString((cudaError_t)err));
+            return AJI_ERR_CUDA;
+        }
+        float sum = 0.0f;
+        cudaMemcpyAsync(&sum, R.scd, sizeof(float), cudaMemcpyDeviceToHost,
+                        stream);
+        if (cudaStreamSynchronize(stream) != cudaSuccess) {
+            c->set_error("scd sync failed");
+            return AJI_ERR_CUDA;
+        }
+        // The reference runs SCDetect on the padded clip; the constant borders
+        // contribute zero difference, so its mean divides by the padded area.
+        if (sum / ((double)R.pw * R.ph) > R.scd_threshold)
+            return AJI_SCENE;
     }
-    float sum = 0.0f;
-    cudaMemcpyAsync(&sum, R.scd, sizeof(float), cudaMemcpyDeviceToHost,
-                    stream);
-    if (cudaStreamSynchronize(stream) != cudaSuccess) {
-        c->set_error("scd sync failed");
-        return AJI_ERR_CUDA;
-    }
-    // The reference runs SCDetect on the padded clip; the constant borders
-    // contribute zero difference, so its mean divides by the padded area.
-    if (sum / ((double)R.pw * R.ph) > R.scd_threshold)
-        return AJI_SCENE;
 
-    // stage both frames into the padded buffers (interior only)
+    // frames the input tensor already holds (by the caller's ids): the same pair again (a higher factor's
+    // next t), or this pair's a is the last pair's b (its planes and features move over); nothing is kept
+    // across a failure below
+    const bool keep = a_id >= 0 && b_id >= 0 && a_id != b_id && R.id_fmt == fmt && R.id_range == a->range;
+    const bool same = keep && R.id_a == a_id && R.id_b == b_id;
+    const bool shift = keep && !same && R.id_b == a_id;
+    const bool fresh[2] = {!same && !shift, !same};
+    R.id_a = R.id_b = -1;
+
+    // stage the new frames into the padded buffers (interior only)
     const size_t doff_y = (size_t)R.pad_t * prow + (size_t)R.pad_l * bpp;
     const size_t doff_uv = py + (size_t)(R.pad_t / 2) * prow +
                            (size_t)R.pad_l * bpp;
@@ -2106,6 +3148,8 @@ extern "C" AJI_EXPORT int aji_infer_rife(aji_ctx *c, const aji_frame *a,
     const aji_frame *src[2] = {a, b};
     void *pad[2] = {R.pad_a, R.pad_b};
     for (int i = 0; i < 2; i++) {
+        if (!fresh[i])
+            continue;
         bool ok;
         if (f444) {
             ok = true;
@@ -2132,7 +3176,17 @@ extern "C" AJI_EXPORT int aji_infer_rife(aji_ctx *c, const aji_frame *a,
     // no resampling at all. Matrix hardcoded BT.709 like the reference.
     const aji_csp csp = aji_make_csp(fmt, AJI_MATRIX_BT709, a->range);
     char *tin = (char *)R.in_tensor;
+    if (shift) {
+        // b's planes (3-5) and features become a's, before b's own overwrite them
+        if (cudaMemcpyAsync(tin, tin + plane * 2 * 3, plane * 2 * 3, cudaMemcpyDeviceToDevice, stream) != cudaSuccess ||
+            (R.native && R.native->move_frame(stream) != cudaSuccess)) {
+            c->set_error("rife frame move failed");
+            return AJI_ERR_CUDA;
+        }
+    }
     for (int i = 0; i < 2; i++) {
+        if (!fresh[i])
+            continue;
         if (f444) {
             err = aji_run_pre444(R.pw, R.ph,
                                  pad[i], prow,
@@ -2157,20 +3211,28 @@ extern "C" AJI_EXPORT int aji_infer_rife(aji_ctx *c, const aji_frame *a,
         return AJI_ERR_CUDA;
     }
 
-    ModelEngine &me = R.engine;
-    if (!me.exec->setTensorAddress(me.in_name, R.in_tensor) ||
-        !me.exec->setTensorAddress(me.out_name, R.out_tensor)) {
-        c->set_error("rife setTensorAddress failed");
-        return AJI_ERR_ENGINE;
-    }
-    if (!me.exec->enqueueV3(stream)) {
-        c->set_error("rife enqueueV3 failed");
-        return AJI_ERR_ENGINE;
+    if (R.native) {
+        const cudaError_t ne = R.native->run(R.in_tensor, (float)t, R.out_tensor, stream, fresh[0], fresh[1]);
+        if (ne != cudaSuccess) {
+            c->set_error("native rife failed: %s", cudaGetErrorString(ne));
+            return AJI_ERR_CUDA;
+        }
+    } else {
+        ModelEngine &me = R.engine;
+        if (!me.exec->setTensorAddress(me.in_name, R.in_tensor) ||
+            !me.exec->setTensorAddress(me.out_name, R.out_tensor)) {
+            c->set_error("rife setTensorAddress failed");
+            return AJI_ERR_ENGINE;
+        }
+        if (!me.exec->enqueueV3(stream)) {
+            c->set_error("rife enqueueV3 failed");
+            return AJI_ERR_ENGINE;
+        }
     }
 
     // RGB -> padded YUV, then crop the window out
     if (f444) {
-        err = aji_run_post444(R.pw, R.ph, R.out_tensor, &csp,
+        err = aji_run_post444(fmt, R.pw, R.ph, R.out_tensor, &csp,
                               R.pad_o, prow,
                               (char *)R.pad_o + py, prow,
                               (char *)R.pad_o + 2 * py, prow, stream);
@@ -2202,6 +3264,10 @@ extern "C" AJI_EXPORT int aji_infer_rife(aji_ctx *c, const aji_frame *a,
         c->set_error("rife crop copy failed");
         return AJI_ERR_CUDA;
     }
+    R.id_a = a_id;
+    R.id_b = b_id;
+    R.id_fmt = fmt;
+    R.id_range = a->range;
     return AJI_OK;
 }
 
@@ -2217,21 +3283,11 @@ extern "C" AJI_EXPORT void aji_destroy(aji_ctx **pc)
     aji_ctx *c = *pc;
     // Stop any in-flight engine build (player quit shouldn't wait minutes
     // for trtexec); the worker's failure path removes the partial engine.
-    if (c->build_running.load()) {
-        intptr_t h = c->build_child.load();
-        if (h) {
-#ifdef _WIN32
-            TerminateProcess((HANDLE)h, 1);
-#else
-            kill((pid_t)h, SIGKILL);
-#endif
-        }
-    }
-    if (c->build_thread.joinable())
-        c->build_thread.join();
+    c->build.stop();
     {
         CtxGuard guard(c->cu_ctx);
         cudaDeviceSynchronize();    // in-flight ticketed work
+        reset_chain_graphs(c);
         for (cudaEvent_t &ev : c->tick_ev) {
             if (ev)
                 cudaEventDestroy(ev);
@@ -2246,21 +3302,37 @@ extern "C" AJI_EXPORT void aji_destroy(aji_ctx **pc)
         aji_plan_destroy(c->pre_resize_plan);
         aji_plan_destroy(c->pr_pre_plan);
         aji_plan_destroy(c->pr_post_plan);
+        aji_plan_destroy(c->fr_pre_plan);
+        aji_plan_destroy(c->fr_resize_plan);
+        aji_plan_destroy(c->fr_post_plan);
+        for (auto &b : c->fr_buf)
+            cudaFree(b);
+        cudaFree(c->fd_acc);
+        cudaFreeHost(c->fd_host);
         rife_teardown(c);
-        if (c->graph_exec)
-            cudaGraphExecDestroy(c->graph_exec);
-        cudaFree(c->stage_in);
-        cudaFree(c->stage_out);
+        temporal_teardown(c);
         c->engines.clear();
+        c->natives.clear();
         c->direct.exec.reset();
         c->direct.engine.reset();
+#ifdef AJI_TRTRTX
+        c->direct.rt.save();  // needs the context
+#endif
         c->runtime.reset();
     }
-    if (c->owns_primary) {
-        CUdevice dev;
-        if (cuDeviceGet(&dev, 0) == CUDA_SUCCESS)
-            cuDevicePrimaryCtxRelease(dev);
-    }
+    if (c->owns_primary)
+        cuDevicePrimaryCtxRelease(c->cu_dev);
     delete c;
     *pc = nullptr;
+}
+
+extern "C" AJI_EXPORT int aji_stream_policy_version(void)
+{
+#ifdef AJI_TRTRTX
+    // The addon cached-only contract is qualified for classic TensorRT.
+    // TensorRT-RTX warm-up/build/fallback requires separate qualification.
+    return 0;
+#else
+    return 1;
+#endif
 }

@@ -1,0 +1,11 @@
+# Dependabot: monthly, grouped, to keep the noise down.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    # the workflows, and the composite action they share
+    directories: ["/", "/.github/actions/linux-build"]
+    schedule:
+      interval: monthly
+    groups:
+      actions:
+        patterns: ["*"]

@@ -18,11 +18,30 @@
  * --rife-chain: times the full upscale+RIFE chain per source frame, honoring
  *   the slot's configured order (aji_rife_before_upscale). Use slots 1012
  *   (upscale then RIFE) vs 1013 (RIFE then upscale) for the order A/B.
+ *
+ * Temporal chains, scheduling tests (untimed; output is what matters):
+ * --ingest-ahead A: ingest A frames further ahead than needed (the aji.h
+ *   contract allows up to 4).
+ * --reset-at K: aji_temporal_reset before frame K and restart the sequence
+ *   numbers there; the frames from K on must match a run starting at K.
+ *
+ * --async-build: the player's build mode (aji_create_params.async_build):
+ *   configure returns passthrough while an engine builds in the background;
+ *   the harness polls (aji_poll) and reconfigures until the chain is active,
+ *   timing the wait and the final configure separately.
  */
 
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#define nap_5ms() Sleep(5)
+#else
+#define nap_5ms() nanosleep(&(struct timespec){0, 5000000}, NULL)
+#endif
 
 #include <cuda_runtime.h>
 
@@ -36,6 +55,14 @@
         return 1; \
     } \
 } while (0)
+
+/* wall clock, ms */
+static double now_ms(void)
+{
+    struct timespec ts;
+    timespec_get(&ts, TIME_UTC);
+    return ts.tv_sec * 1e3 + ts.tv_nsec / 1e6;
+}
 
 static void log_cb(void *opaque, int level, const char *msg)
 {
@@ -51,14 +78,16 @@ int main(int argc, char **argv)
     const char *rife_model_dir = NULL;
     const char *format = "nv12", *matrix = "709", *range = "limited", *siting = "left";
     int w = 0, h = 0, max_frames = 1 << 30, slot = 1, rife = 0, out444 = 0;
-    int rife_chain = 0;
+    int rife_chain = 0, ingest_ahead = -1, reset_at = -1, async_build = 0, rife_ids = 0;
 
     double fps = 23.976;
 
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--rife")) { rife = 1; continue; }
         if (!strcmp(argv[i], "--rife-chain")) { rife_chain = 1; continue; }
+        if (!strcmp(argv[i], "--rife-ids")) { rife = 1; rife_ids = 1; continue; }  /* aji_infer_rife_ids, the frame numbers */
         if (!strcmp(argv[i], "--out444")) { out444 = 1; continue; }
+        if (!strcmp(argv[i], "--async-build")) { async_build = 1; continue; }
         if (i >= argc - 1) break;
         if (!strcmp(argv[i], "--engine")) engine = argv[++i];
         else if (!strcmp(argv[i], "--conf")) conf = argv[++i];
@@ -77,6 +106,8 @@ int main(int argc, char **argv)
         else if (!strcmp(argv[i], "--width")) w = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--height")) h = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--frames")) max_frames = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--ingest-ahead")) ingest_ahead = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--reset-at")) reset_at = atoi(argv[++i]);
     }
     if ((!engine && !conf) || !input || w < 2 || h < 2) {
         fprintf(stderr, "missing required args (see header comment)\n");
@@ -98,11 +129,13 @@ int main(int argc, char **argv)
         .trtexec_env = trtexec_env,
         .slot = slot,
         .rife_model_dir = rife_model_dir,
+        .async_build = async_build,
         .engine_path = engine,
         .max_width = w,
         .max_height = h,
         .log = log_cb,
     };
+    const double t_create = now_ms();
     aji_ctx *aji = aji_create(&params);
     if (!aji) {
         fprintf(stderr, "aji_create failed\n");
@@ -110,12 +143,43 @@ int main(int argc, char **argv)
     }
 
     int ow = 0, oh = 0;
+    const double t_configure = now_ms();
     int act = aji_configure(aji, w, h, fps, &ow, &oh);
     if (act < 0) {
         fprintf(stderr, "aji_configure: %d: %s\n", act, aji_last_error(aji));
         return 1;
     }
     printf("%s\n", aji_current_log(aji));
+    /* wall clock; configure includes any engine build and, on TensorRT-RTX,
+     * the kernel JIT at execution-context creation */
+    printf("timing: create %.1f ms, configure %.1f ms (wall)\n",
+           t_configure - t_create, now_ms() - t_configure);
+    /* async: while the configure log shows a background job (an engine
+     * build, or TensorRT-RTX's warm-up of a cached engine), poll for it and
+     * reconfigure, as the player does. This includes a chain that came back
+     * active without its RIFE step while the RIFE engine builds, and
+     * multi-engine chains, which cascade one job at a time. */
+    while (async_build && act >= 0 &&
+           (strstr(aji_current_log(aji), "Building") ||
+            strstr(aji_current_log(aji), "Preparing"))) {
+        const double t_wait = now_ms();
+        while (!aji_poll(aji)) {
+            if (now_ms() - t_wait > 600000) {
+                fprintf(stderr, "async build: no aji_poll after 10 min\n");
+                return 1;
+            }
+            nap_5ms();
+        }
+        const double t_re = now_ms();
+        act = aji_configure(aji, w, h, fps, &ow, &oh);
+        printf("timing: async build %.1f ms (until aji_poll), reconfigure "
+               "%.1f ms (wall)\n", t_re - t_wait, now_ms() - t_re);
+        if (act < 0) {
+            fprintf(stderr, "aji_configure: %d: %s\n", act, aji_last_error(aji));
+            return 1;
+        }
+        printf("%s\n", aji_current_log(aji));
+    }
 
     if (rife_chain) {
         // Full upscale+RIFE chain timing, honoring the chain's configured
@@ -315,15 +379,22 @@ int main(int argc, char **argv)
         cudaStream_t stream;
         CK(cudaStreamCreate(&stream));
 
-        int prev = -1, cur = 0, n = 0, interp = 0, scenes = 0;
+        int prev = -1, cur = 0, n = 0, interp = 0, scenes = 0, timed = 0;
+        double rife_ms = 0;
+        cudaEvent_t re0, re1;
+        CK(cudaEventCreate(&re0));
+        CK(cudaEventCreate(&re1));
         while (n < max_frames && fread(h_in, 1, frame_sz, fin) == frame_sz) {
             CK(cudaMemcpyAsync(fr[cur].plane[0], h_in, y_sz,
                                cudaMemcpyHostToDevice, stream));
             CK(cudaMemcpyAsync(fr[cur].plane[1], (char *)h_in + y_sz, uv_sz,
                                cudaMemcpyHostToDevice, stream));
             if (prev >= 0 && fout) {
-                int ret = aji_infer_rife(aji, &fr[prev], &fr[cur], 0.5,
-                                         &fr[2], stream);
+                CK(cudaStreamSynchronize(stream));
+                CK(cudaEventRecord(re0, stream));
+                int ret = rife_ids ? aji_infer_rife_ids(aji, &fr[prev], n - 1, &fr[cur], n, 0.5, &fr[2], stream, -1)
+                                   : aji_infer_rife(aji, &fr[prev], &fr[cur], 0.5, &fr[2], stream);
+                CK(cudaEventRecord(re1, stream));
                 const aji_frame *emit;
                 if (ret == AJI_OK) {
                     emit = &fr[2];
@@ -341,6 +412,12 @@ int main(int argc, char **argv)
                 CK(cudaMemcpyAsync((char *)h_out + y_sz, emit->plane[1],
                                    uv_sz, cudaMemcpyDeviceToHost, stream));
                 CK(cudaStreamSynchronize(stream));
+                if (ret == AJI_OK && interp > 2) {  // skip the first two (warm-up)
+                    float ms = 0;
+                    CK(cudaEventElapsedTime(&ms, re0, re1));
+                    rife_ms += ms;
+                    timed++;
+                }
                 if (fwrite(h_out, 1, frame_sz, fout) != frame_sz) {
                     perror("fwrite");
                     return 1;
@@ -364,6 +441,9 @@ int main(int argc, char **argv)
         }
         printf("rife: %d source frames, %d interpolated, %d scene skips\n",
                n, interp, scenes);
+        if (timed)
+            printf("rife time: %.3f ms per interpolated frame avg (%d timed, incl. scene detection)\n",
+                   rife_ms / timed, timed);
         if (fout) fclose(fout);
         fclose(fin);
         aji_destroy(&aji);
@@ -420,6 +500,150 @@ int main(int argc, char **argv)
     double total_ms = 0;
     int timed = 0;
 
+    const int radius = aji_temporal_radius(aji);
+    if (radius > 0 && (ingest_ahead >= 0 || reset_at >= 0)) {
+        // Scheduling test: the whole input is held in memory so frames can
+        // be ingested ahead of the output and re-ingested after a reset.
+        // Frame k is emitted once k+radius+ahead is in (or the input ends).
+        const int ahead = ingest_ahead > 0 ? ingest_ahead : 0;
+        printf("temporal: %d-frame window, ingest %d ahead, reset at %d\n",
+               2 * radius + 1, ahead, reset_at);
+        size_t cap = 64, nfr = 0;
+        char *all = malloc(cap * frame_sz);
+        while (all && (int)nfr < max_frames &&
+               fread(h_in, 1, frame_sz, fin) == frame_sz) {
+            if (nfr == cap) {
+                char *grown = realloc(all, (cap *= 2) * frame_sz);
+                if (!grown) { free(all); all = NULL; break; }
+                all = grown;
+            }
+            memcpy(all + nfr * frame_sz, h_in, frame_sz);
+            nfr++;
+        }
+        if (!all) { fprintf(stderr, "out of memory\n"); return 1; }
+        size_t base = 0, next = 0;  // seq = frame - base
+        for (size_t k = 0; k < nfr; k++) {
+            if ((int)k == reset_at) {
+                aji_temporal_reset(aji);
+                base = next = k;
+            }
+            while (next < nfr && next <= k + radius + ahead) {
+                memcpy(h_in, all + next * frame_sz, frame_sz);
+                CK(cudaMemcpyAsync(in.plane[0], h_in, y_sz,
+                                   cudaMemcpyHostToDevice, stream));
+                CK(cudaMemcpyAsync(in.plane[1], (char *)h_in + y_sz, uv_sz,
+                                   cudaMemcpyHostToDevice, stream));
+                int ret = aji_ingest(aji, &in, (uint64_t)(next - base),
+                                     stream);
+                if (ret != AJI_OK) {
+                    fprintf(stderr, "aji_ingest: %d: %s\n", ret,
+                            aji_last_error(aji));
+                    return 1;
+                }
+                CK(cudaStreamSynchronize(stream));  // h_in is reused
+                next++;
+            }
+            int ret = aji_infer_seq(aji, (uint64_t)(k - base), &out, stream);
+            if (ret != AJI_OK) {
+                fprintf(stderr, "aji_infer_seq: %d: %s\n", ret,
+                        aji_last_error(aji));
+                return 1;
+            }
+            CK(cudaMemcpyAsync(h_out, out.plane[0], oy_sz,
+                               cudaMemcpyDeviceToHost, stream));
+            CK(cudaMemcpyAsync((char *)h_out + oy_sz, out.plane[1],
+                               out444 ? oy_sz : ouv_sz,
+                               cudaMemcpyDeviceToHost, stream));
+            if (out444)
+                CK(cudaMemcpyAsync((char *)h_out + 2 * oy_sz, out.plane[2],
+                                   oy_sz, cudaMemcpyDeviceToHost, stream));
+            CK(cudaStreamSynchronize(stream));
+            if (fout &&
+                fwrite(h_out, 1, oy_sz + ouv_sz, fout) != oy_sz + ouv_sz) {
+                perror("fwrite");
+                return 1;
+            }
+            n++;
+        }
+        free(all);
+        printf("frames: %d\n", n);
+        if (fout) fclose(fout);
+        fclose(fin);
+        aji_destroy(&aji);
+        return 0;
+    }
+    if (radius > 0) {
+        // Temporal chain: frames are ingested in order and frame k is
+        // emitted once k+radius is in (the input is not looped: a wrap
+        // would be a scene cut). The last radius frames drain at EOF with
+        // a clamped window.
+        printf("temporal: %d-frame window\n", 2 * radius + 1);
+        int nread = 0;
+        for (;;) {
+            const int have = nread < max_frames &&
+                             fread(h_in, 1, frame_sz, fin) == frame_sz;
+            const int center = have ? nread - radius : n;
+            if (!have && center >= nread)
+                break;
+            CK(cudaEventRecord(ev0, stream));
+            if (have) {
+                CK(cudaMemcpyAsync(in.plane[0], h_in, y_sz,
+                                   cudaMemcpyHostToDevice, stream));
+                CK(cudaMemcpyAsync(in.plane[1], (char *)h_in + y_sz, uv_sz,
+                                   cudaMemcpyHostToDevice, stream));
+                int ret = aji_ingest(aji, &in, (uint64_t)nread, stream);
+                if (ret != AJI_OK) {
+                    fprintf(stderr, "aji_ingest: %d: %s\n", ret,
+                            aji_last_error(aji));
+                    return 1;
+                }
+                nread++;
+            }
+            if (center < 0) {
+                // h_in is reused by the next fread: let the upload finish
+                CK(cudaStreamSynchronize(stream));
+                continue;
+            }
+            int ret = aji_infer_seq(aji, (uint64_t)center, &out, stream);
+            if (ret != AJI_OK) {
+                fprintf(stderr, "aji_infer_seq: %d: %s\n", ret,
+                        aji_last_error(aji));
+                return 1;
+            }
+            CK(cudaEventRecord(ev1, stream));
+            if (fout) {
+                CK(cudaMemcpyAsync(h_out, out.plane[0], oy_sz,
+                                   cudaMemcpyDeviceToHost, stream));
+                CK(cudaMemcpyAsync((char *)h_out + oy_sz, out.plane[1],
+                                   out444 ? oy_sz : ouv_sz,
+                                   cudaMemcpyDeviceToHost, stream));
+                if (out444)
+                    CK(cudaMemcpyAsync((char *)h_out + 2 * oy_sz,
+                                       out.plane[2], oy_sz,
+                                       cudaMemcpyDeviceToHost, stream));
+            }
+            CK(cudaStreamSynchronize(stream));
+            float ms = 0;
+            CK(cudaEventElapsedTime(&ms, ev0, ev1));
+            if (n >= warmup && have) {
+                total_ms += ms;
+                timed++;
+            }
+            if (fout &&
+                fwrite(h_out, 1, oy_sz + ouv_sz, fout) != oy_sz + ouv_sz) {
+                perror("fwrite");
+                return 1;
+            }
+            n++;
+        }
+        printf("frames: %d, device chain time: %.3f ms/frame avg (%d timed)\n",
+               n, timed ? total_ms / timed : 0.0, timed);
+        if (fout) fclose(fout);
+        fclose(fin);
+        aji_destroy(&aji);
+        return 0;
+    }
+
     while (n < max_frames) {
         if (fread(h_in, 1, frame_sz, fin) != frame_sz) {
             if (n == 0) {
@@ -436,6 +660,9 @@ int main(int argc, char **argv)
         CK(cudaMemcpyAsync(in.plane[1], (char *)h_in + y_sz, uv_sz,
                            cudaMemcpyHostToDevice, stream));
 
+        if (n == 0)
+            CK(cudaStreamSynchronize(stream));  /* upload out of the wall time */
+        const double t_frame = now_ms();
         CK(cudaEventRecord(ev0, stream));
         int ret = aji_infer(aji, &in, &out, stream);
         if (ret != AJI_OK) {
@@ -443,6 +670,11 @@ int main(int argc, char **argv)
             return 1;
         }
         CK(cudaEventRecord(ev1, stream));
+        if (n == 0) {
+            CK(cudaStreamSynchronize(stream));
+            printf("timing: first frame %.1f ms (wall, incl. graph capture)\n",
+                   now_ms() - t_frame);
+        }
 
         if (fout) {
             CK(cudaMemcpyAsync(h_out, out.plane[0], oy_sz,

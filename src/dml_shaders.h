@@ -306,7 +306,10 @@ void cs_rife_consts(uint3 id : SV_DispatchThreadID)
 #endif
 }
 
-// ---- cs_scd_partial: per-group sum of |Ya - Yb| * norm ----
+)hlsl"
+// MSVC caps a single string literal at 16380 bytes (C2026); adjacent
+// literals concatenate into one array, so split the source here.
+R"hlsl(// ---- cs_scd_partial: per-group sum of |Ya - Yb| * norm ----
 // (misc.SCDetect's metric; HLSL has no float atomics, so this is a
 // two-pass reduction.) di = {w, h, groups_x}, dj = {pitch_a, pitch_b},
 // kr = norm. d0 = plane a, d1 = plane b, d2 = partials (one float per
@@ -335,7 +338,8 @@ void cs_scd_partial(uint3 id : SV_DispatchThreadID,
 }
 
 // ---- cs_scd_final: one group sums all partials ----
-// di.x = partial count. d0 = partials, d1 = result (one float).
+// di.x = partial count, dj.x = result float index. d0 = partials,
+// d1 = result.
 [numthreads(256, 1, 1)]
 void cs_scd_final(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex)
 {
@@ -351,7 +355,108 @@ void cs_scd_final(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex)
         GroupMemoryBarrierWithGroupSync();
     }
     if (gi == 0)
-        d1.Store(0u, asuint(scd_gs[0]));
+        d1.Store((uint)dj.x * 4u, asuint(scd_gs[0]));
+}
+
+// ---- cs_rgb_diff_partial: per-group sum of the mean |a - b| over the
+// three tensor planes (temporal scene detection; cs_scd_final reduces).
+// di = {w, h, groups_x}, dj = {a element offset, b element offset}.
+// d0 = frames (both in one buffer), d2 = partials.
+[numthreads(32, 8, 1)]
+void cs_rgb_diff_partial(uint3 id : SV_DispatchThreadID,
+                         uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
+{
+    float d = 0.0f;
+    if (id.x < (uint)di.x && id.y < (uint)di.y) {
+        uint plane = (uint)di.x * (uint)di.y;
+        uint i = id.y * (uint)di.x + id.x;
+        [unroll]
+        for (uint ch = 0; ch < 3; ch++)
+            d += abs(TLOAD(d0, (uint)dj.x + ch * plane + i) -
+                     TLOAD(d0, (uint)dj.y + ch * plane + i));
+        d *= 1.0f / 3.0f;
+    }
+    scd_gs[gi] = d;
+    GroupMemoryBarrierWithGroupSync();
+    [unroll]
+    for (uint n = 128; n > 0; n >>= 1) {
+        if (gi < n)
+            scd_gs[gi] += scd_gs[gi + n];
+        GroupMemoryBarrierWithGroupSync();
+    }
+    if (gi == 0)
+        d2.Store((gid.y * (uint)di.z + gid.x) * 4u, asuint(scd_gs[0]));
+}
+
+// ---- cs_temporal_gather: window frames -> [3T, ph, pw] model input ----
+// Window position z reads the nearest frame on the center's side of the
+// first scene cut between it and the center (see k_temporal_gather), and
+// w x h frames are edge-replicated to pw x ph. di = {w, h, pw, ph},
+// dj = {T, slots 0-5, slots 6-11, slots 12-14} (5 bits per window
+// position: the frame's ring slot), asuint(qdiv) = bit k set when the cut
+// metric between positions k and k+1 is valid, kr = threshold (<= 0
+// disables), kb = 1 / (w * h). d0 = ring (slot s at s * 3*w*h elements),
+// d1 = per-slot cut metrics (float sums), d2 = model input.
+// IO16: 2 px per thread (pw is a multiple of 32).
+uint gather_slot(uint k)
+{
+    uint word = k < 6u ? (uint)dj.y : (k < 12u ? (uint)dj.z : (uint)dj.w);
+    return (word >> ((k % 6u) * 5u)) & 31u;
+}
+
+bool gather_cut(uint k)
+{
+    if (!((asuint(qdiv) >> k) & 1u))
+        return false;
+    return asfloat(d1.Load(gather_slot(k + 1u) * 4u)) * kb > kr;
+}
+
+[numthreads(32, 8, 1)]
+void cs_temporal_gather(uint3 id : SV_DispatchThreadID)
+{
+    uint t = (uint)dj.x, z = id.z, center = (t - 1u) / 2u;
+    uint w = (uint)di.x, h = (uint)di.y, pw = (uint)di.z, ph = (uint)di.w;
+#if IO16
+    uint x0 = id.x * 2u;
+#else
+    uint x0 = id.x;
+#endif
+    if (x0 >= pw || id.y >= ph || z >= t)
+        return;
+
+    uint e = z;
+    if (kr > 0.0f) {
+        e = center;
+        if (z > center) {
+            for (uint k = center; k < z; k++) {
+                if (gather_cut(k))
+                    break;
+                e = k + 1u;
+            }
+        } else {
+            for (uint k = center; k > z; k--) {
+                if (gather_cut(k - 1u))
+                    break;
+                e = k - 1u;
+            }
+        }
+    }
+
+    uint plane = w * h, dplane = pw * ph;
+    uint src = gather_slot(e) * 3u * plane;
+    uint sy = min(id.y, h - 1u);
+    uint dst = z * 3u * dplane + id.y * pw + x0;
+    [unroll]
+    for (uint ch = 0; ch < 3; ch++) {
+        uint row = src + ch * plane + sy * w;
+#if IO16
+        float a = TLOAD(d0, row + min(x0, w - 1u));
+        float b = TLOAD(d0, row + min(x0 + 1u, w - 1u));
+        d2.Store((dst + ch * dplane) * 2u, f32tof16(a) | (f32tof16(b) << 16u));
+#else
+        d2.Store((dst + ch * dplane) * 4u, asuint(TLOAD(d0, row + min(x0, w - 1u))));
+#endif
+    }
 }
 
 // ---- cs_post_matrix: RGB tensor -> quantized Y raw + chroma f32 ----
@@ -388,6 +493,96 @@ void cs_post_matrix(uint3 id : SV_DispatchThreadID)
         }
     }
     d1.Store((uint)y * (uint)dj.x + (uint)x0 * RAWSIZE, ydword);
+}
+
+// ---- cs_post_mh: cs_post_matrix + cs_h_f32 in one pass ----
+// RGB tensor -> quantized Y raw + horizontally resampled chroma fp32 (2 planes
+// cw*h), without the full-res chroma round trip. A group row covers POST_CO
+// chroma outputs: their mirrored source span's chroma and their weights sit in
+// groupshared; values and summation order are cs_post_matrix's and cs_h_f32's.
+// di = {w, h, taps, cw}, dj.x = y row stride bytes. t0/t1 = the horizontal
+// pass's starts/weights. d0 = tensor in, d1 = y raw out, d2 = chroma out.
+// Host guarantees taps <= POST_TAPS and every group's span <= POST_SPAN.
+#define POST_CO 64
+#define POST_SPAN 192
+#define POST_TAPS 16
+groupshared float sh_y[8 * POST_SPAN];
+groupshared float sh_u[8 * POST_SPAN];
+groupshared float sh_v[8 * POST_SPAN];
+groupshared float sh_w[POST_CO * POST_TAPS];
+groupshared int sh_s[POST_CO];
+
+[numthreads(32, 8, 1)]
+void cs_post_mh(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID)
+{
+    int w = di.x, h = di.y, taps = di.z, cw = di.w;
+    int cx0 = (int)gid.x * POST_CO;
+    int y = (int)gid.y * 8 + (int)tid.y;
+    uint flat = tid.y * 32u + tid.x;
+    int nco = min(POST_CO, cw - cx0);
+    // transposed ([tap][output]): a warp's 32 outputs read 32 banks
+    for (uint i = flat; i < (uint)(nco * taps); i += 256u)
+        sh_w[(i % (uint)taps) * POST_CO + i / (uint)taps] = weights[(uint)cx0 * (uint)taps + i];
+    if (flat < (uint)nco)
+        sh_s[flat] = starts[cx0 + (int)flat];
+    int s_lo = starts[cx0];
+    int span = starts[cx0 + nco - 1] + taps - s_lo;
+    uint plane = (uint)w * (uint)h;
+    uint srow = tid.y * POST_SPAN;
+    if (y < h) {
+        for (int i = (int)tid.x; i < span; i += 32) {
+            uint idx = (uint)y * (uint)w + (uint)mirr(s_lo + i, w);
+            float r = TLOAD(d0, idx);
+            float g = TLOAD(d0, plane + idx);
+            float b = TLOAD(d0, 2u * plane + idx);
+            float Y = kr * r + (1.0f - kr - kb) * g + kb * b;
+            sh_y[srow + i] = Y;
+            sh_u[srow + i] = (b - Y) / (2.0f * (1.0f - kb));
+            sh_v[srow + i] = (r - Y) / (2.0f * (1.0f - kr));
+        }
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if (y >= h)
+        return;
+    int xend = min(2 * (cx0 + POST_CO), w);
+    for (int x0 = 2 * cx0 + (int)tid.x * TPX; x0 < xend; x0 += 32 * TPX) {
+        uint ydword = 0u;
+        [unroll]
+        for (int k = 0; k < TPX; k++) {
+            int x = min(x0 + k, w - 1);   // clamp: spill goes to row padding
+            int sl = x - s_lo;            // in the span unmirrored: reuse its Y
+            float Y;
+            if (sl >= 0 && sl < span) {
+                Y = sh_y[srow + sl];
+            } else {
+                uint idx = (uint)y * (uint)w + x;
+                float r = TLOAD(d0, idx);
+                float g = TLOAD(d0, plane + idx);
+                float b = TLOAD(d0, 2u * plane + idx);
+                Y = kr * r + (1.0f - kr - kb) * g + kb * b;
+            }
+            uint q = (uint)quant(Y * yscale + yoff, qdiv, qmax);
+#if T16
+            ydword |= (q & 0xffffu) << (k * 16);
+#else
+            ydword |= (q & 0xffu) << (k * 8);
+#endif
+        }
+        d1.Store((uint)y * (uint)dj.x + (uint)x0 * RAWSIZE, ydword);
+    }
+    uint cplane = (uint)cw * (uint)h;
+    for (int o = (int)tid.x; o < nco; o += 32) {
+        uint b0 = srow + (uint)(sh_s[o] - s_lo);
+        float a = 0.0f, c = 0.0f;
+        for (int j = 0; j < taps; j++) {
+            float wt = sh_w[j * POST_CO + o];
+            a += wt * sh_u[b0 + j];
+            c += wt * sh_v[b0 + j];
+        }
+        uint e = (uint)y * (uint)cw + (uint)(cx0 + o);
+        d2.Store(e * 4u, asuint(a));
+        d2.Store((cplane + e) * 4u, asuint(c));
+    }
 }
 
 // ---- cs_h_f32: horizontal resample of N planar fp32 planes ----
@@ -488,5 +683,87 @@ void cs_rs_v(uint3 id : SV_DispatchThreadID)
     d1.Store(e * 4u, asuint(a[0]));
     d1.Store((e + 1u) * 4u, asuint(a[1]));
 #endif
+}
+)hlsl"
+R"hlsl(// ---- cs_frame_diff: aji_frame_diff's 8x8 tiles (k_tile_diff) ----
+// One thread per 8x8 tile of a plane with C interleaved components (each
+// component its own tile): the tile's mean |b - a| (the larger of the C),
+// max-reduced over the group and folded into the accumulator with one
+// InterlockedMax on the float's bits (they order like the floats for
+// values >= 0). The mean is float(sum) * weights[n] for a tile of n
+// pixels, where the host computed weights[n] = scale / (float)n exactly as
+// k_tile_diff computes its inv, so both backends give the same floats.
+// With regions, each tile's signed sum also goes to its cell of the 4x4
+// grid (region rx holds tiles tx * 4 / tiles_x == rx), summed per group in
+// groupshared memory (|sum| < 2^31 for 256 tiles of 16-bit samples).
+// cs_5_0 has no 64-bit atomics, so the group's sum s is added as two
+// halves: its low 16 bits (unsigned) and s >> 16 (arithmetic); the host
+// recombines hi * 65536 + lo.
+// di = {w, h, C, regions}, dj = {pitch a, pitch b, sample kind: 0 u8,
+// 1 u16, 2 packed R10G10B10A2 (C = 3)}. weights = the scale / n table
+// (t1). d0 = plane a, d1 = plane b, d2 = accumulator: dword 0 the max
+// bits, 1-16 the low halves, 17-32 the high halves (zeroed by the host).
+groupshared float fd_max[256];
+groupshared int fd_rsum[16];
+
+uint fd_load(RWByteAddressBuffer b, uint row, uint x, uint k, uint c)
+{
+    uint kind = (uint)dj.z;
+    if (kind == 2u)
+        return (b.Load(row + x * 4u) >> (k * 10u)) & 0x3ffu;
+    if (kind == 1u)
+        return load_u16(b, row + (x * c + k) * 2u);
+    return load_u8(b, row + x * c + k);
+}
+
+[numthreads(32, 8, 1)]
+void cs_frame_diff(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex)
+{
+    if (gi < 16u)
+        fd_rsum[gi] = 0;
+    GroupMemoryBarrierWithGroupSync();
+
+    const uint w = (uint)di.x, h = (uint)di.y, c = (uint)di.z;
+    const uint tiles_x = (w + 7u) >> 3, tiles_y = (h + 7u) >> 3;
+    float m = 0.0f;
+    if (id.x < tiles_x && id.y < tiles_y) {
+        const uint x0 = id.x * 8u, y0 = id.y * 8u;
+        const uint nx = min(8u, w - x0), ny = min(8u, h - y0);
+        uint asum[3] = {0u, 0u, 0u};
+        int ssum = 0;
+        for (uint y = 0; y < ny; y++) {
+            const uint ra = (y0 + y) * (uint)dj.x, rb = (y0 + y) * (uint)dj.y;
+            for (uint x = 0; x < nx; x++) {
+                for (uint k = 0; k < c; k++) {
+                    const int d = (int)fd_load(d1, rb, x0 + x, k, c) -
+                                  (int)fd_load(d0, ra, x0 + x, k, c);
+                    asum[k] += (uint)abs(d);
+                    ssum += d;
+                }
+            }
+        }
+        const float inv = weights[nx * ny];
+        for (uint k = 0; k < c; k++)
+            m = max(m, (float)asum[k] * inv);
+        if (di.w != 0 && ssum != 0) {
+            const uint r = (id.y * 4u / tiles_y) * 4u + id.x * 4u / tiles_x;
+            InterlockedAdd(fd_rsum[r], ssum);
+        }
+    }
+    fd_max[gi] = m;
+    GroupMemoryBarrierWithGroupSync();
+    [unroll]
+    for (uint n = 128; n > 0; n >>= 1) {
+        if (gi < n)
+            fd_max[gi] = max(fd_max[gi], fd_max[gi + n]);
+        GroupMemoryBarrierWithGroupSync();
+    }
+    if (gi == 0u && fd_max[0] > 0.0f)
+        d2.InterlockedMax(0, asuint(fd_max[0]));
+    if (di.w != 0 && gi < 16u && fd_rsum[gi] != 0) {
+        const int s = fd_rsum[gi];
+        d2.InterlockedAdd((1u + gi) * 4u, (uint)s & 0xffffu);
+        d2.InterlockedAdd((17u + gi) * 4u, (uint)(s >> 16));
+    }
 }
 )hlsl";

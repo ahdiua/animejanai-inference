@@ -88,7 +88,7 @@ struct IniFile {
 
 bool read_ini(const char *path, IniFile *out)
 {
-    std::ifstream f(path);
+    std::ifstream f(std::filesystem::u8path(path));  // UTF-8, also on Windows
     if (!f)
         return false;
     std::string line, cur;
@@ -165,7 +165,31 @@ AjiChainConf parse_chain(const Section &sec, int chain)
             to_double(mget("resize_factor_before_upscale", "100"), 100);
         mc.resize_height_before_upscale =
             to_double(mget("resize_height_before_upscale", "0"), 0);
+        mc.frames = (int)to_double(mget("frames", "0"), 0);
+        mc.temporal_scene_threshold =
+            to_double(mget("temporal_scene_threshold", "0.150"), 0.150);
         c.models.push_back(std::move(mc));
+    }
+
+    // upscale=no keeps the chain's models in the conf but skips them, so only
+    // the temporal fix and RIFE below run, at the source resolution.
+    if (!parse_yes(get("upscale", "yes")))
+        c.models.clear();
+
+    // Temporal fix (vs_temporalfix): one more temporal model, after the
+    // upscale models at the resolution they produce, or with
+    // temporal_fix_before_upscale=yes before them at the source resolution
+    // (a 2x upscale gives it a quarter of the pixels to process).
+    std::string tfix = get("temporal_fix_model", "");
+    if (!tfix.empty()) {
+        AjiModelConf mc;
+        mc.name = tfix;
+        mc.temporal_scene_threshold =
+            to_double(get("temporal_fix_scene_threshold", "0.150"), 0.150);
+        if (parse_yes(get("temporal_fix_before_upscale", "no")))
+            c.models.insert(c.models.begin(), std::move(mc));
+        else
+            c.models.push_back(std::move(mc));
     }
 
     // RIFE keys mirror animejanai_config.py: ints go through float parsing,
@@ -177,6 +201,7 @@ AjiChainConf parse_chain(const Section &sec, int chain)
     c.rife_ensemble = parse_yes(get("rife_ensemble", "no"));
     c.rife_scd_threshold =
         to_double(get("rife_scene_detect_threshold", "0.150"), 0.150);
+    c.rife_scene_detect_enhanced = parse_yes(get("rife_scene_detect_enhanced", "no"));
     c.rife_before_upscale = parse_yes(get("rife_before_upscale", "yes"));
     return c;
 }
@@ -187,6 +212,12 @@ AjiSlotConf parse_slot(const Section &sec)
     auto it = sec.find("profile_name");
     if (it != sec.end())
         s.profile_name = it->second;
+    it = sec.find("native_span_precision");
+    if (it != sec.end()) {
+        const auto precision = lower(strip(it->second));
+        if (precision == "fp8") s.span_precision = ajinative::SpanPrecision::FP8;
+        if (precision == "fp16") s.span_precision = ajinative::SpanPrecision::FP16;
+    }
 
     std::set<int> chain_ids;
     for (const auto &kv : sec) {
@@ -312,17 +343,63 @@ void apply_sharp_presets(AjiConf *conf, const Section &global)
 
 } // namespace
 
+std::string aji_rife_model_name(int code, bool ensemble)
+{
+    if (code == 4262)
+        return ensemble ? "" : "rife_v4.26_heavy";
+    const std::string digits = std::to_string(code);
+    if (digits.size() < 2)
+        return "";
+    std::string name = "rife_v" + digits.substr(0, 1) + "." + digits.substr(1, 2);
+    if (digits.size() == 4 && digits.back() == '1')
+        name += "_lite";
+    if (ensemble)
+        name += "_ensemble";
+    return name;
+}
+
 std::string aji_chain_missing_model(const std::string &model_dir,
                                     const AjiChainConf &chain)
 {
     for (const auto &m : chain.models) {
         if (m.name.empty())
             continue;
-        if (!std::filesystem::exists(
-                std::filesystem::path(model_dir) / (m.name + ".onnx")))
+        std::error_code ec;
+        if (!std::filesystem::exists(std::filesystem::u8path(model_dir) /
+                                         std::filesystem::u8path(m.name + ".onnx"),
+                                     ec))
             return m.name;
     }
     return std::string();
+}
+
+const AjiChainConf *aji_select_chain(const AjiConf &conf, int slot,
+                                     const std::string &model_dir, int w,
+                                     int h, double fps,
+                                     std::vector<std::string> *skipped)
+{
+    auto sit = conf.slots.find(slot);
+    if (sit == conf.slots.end())
+        return nullptr;
+    const double px = (double)w * h;
+    for (const auto &ch : sit->second.chains) {
+        if (ch.min_px <= px && px <= ch.max_px &&
+            ch.min_fps <= fps && fps <= ch.max_fps) {
+            // Skip a matching chain whose model file is missing (e.g. a
+            // stale config reference after a model rename): degrade to the
+            // next chain / passthrough instead of failing playback.
+            std::string missing = aji_chain_missing_model(model_dir, ch);
+            if (!missing.empty()) {
+                if (skipped)
+                    skipped->push_back(
+                        "Chain " + std::to_string(ch.index) +
+                        " skipped: model not found: " + missing + ".onnx");
+                continue;
+            }
+            return &ch;
+        }
+    }
+    return nullptr;
 }
 
 bool aji_conf_load(const char *path, AjiConf *out, std::string *err)
@@ -348,6 +425,16 @@ bool aji_conf_load(const char *path, AjiConf *out, std::string *err)
         auto lit = g.find("logging");
         if (lit != g.end())
             out->logging = parse_yes(lit->second);
+        auto nit = g.find("native");
+        if (nit != g.end()) {
+            const std::string v = lower(strip(nit->second));
+            out->native = !(v == "off" || v == "no");  // on, yes, auto, empty: native
+        }
+        auto hit = g.find("reuse_held_frames");
+        if (hit != g.end()) {
+            const std::string v = lower(strip(hit->second));
+            out->reuse_held_frames = !(v == "off" || v == "no" || v == "false" || v == "0");
+        }
         auto tit = g.find("trt_engine_settings");
         if (tit != g.end()) {
             std::string v = strip(tit->second);

@@ -4,19 +4,25 @@
  * Thin dispatcher honoring animejanai.conf's [global] backend key
  * (3.3.x semantics: case-insensitive; "directml" -> DML, "ncnn" -> DML
  * with a warning (NCNN is retired; DirectML serves its audience),
- * anything else incl. absent/no conf -> TensorRT). Loads the sibling
- * backend library (aji_trt / aji_dml) from its own directory and
+ * "tensorrt-rtx" (also "tensorrt_rtx", "trt-rtx", "trtrtx") -> TensorRT
+ * for RTX, "vulkan" (also "vk") -> aji_vk, anything else incl. absent/no
+ * conf -> TensorRT). Loads the
+ * sibling backend library (aji_trt / aji_trtrtx / aji_dml / aji_vk) from its own
+ * directory and
  * forwards the whole C ABI. Keeps nvinfer/onnxruntime out of the
  * process until the chosen backend actually needs them.
  */
 
 #include "aji.h"
 #include "aji_conf.h"
+#include "core/fileio.h"
+#include "core/runtime_packs.h"
 
 #include <cctype>
 #include <cstdarg>
 #include <cstdio>
 #include <cstring>
+#include <memory>
 #include <string>
 
 #ifdef _WIN32
@@ -43,19 +49,66 @@ struct aji_backend {
     int (*scale_factor)(aji_ctx *);
     int (*rife_factor)(aji_ctx *, int *, int *);
     int (*rife_before_upscale)(aji_ctx *);
+    int (*rife_enhanced_scene)(aji_ctx *);
     int (*pre_resize)(aji_ctx *, int *, int *);
     int (*resize)(aji_ctx *, const aji_frame *, const aji_frame *, void *);
+    int (*resize_frame)(aji_ctx *, const aji_frame *, const aji_frame *, void *);
+    int (*copy_frame)(aji_ctx *, const aji_frame *, const aji_frame *);
+    int (*frame_diff)(aji_ctx *, const aji_frame *, const aji_frame *,
+                      aji_frame_diff_result *, void *);
+    int (*frame_diff_marked)(aji_ctx *, const aji_frame *, const aji_frame *,
+                             aji_frame_diff_result *, void *, uint64_t);
+    uint64_t (*d3d11_mark)(aji_ctx *);
     int (*poll)(aji_ctx *);
     int (*infer_rife)(aji_ctx *, const aji_frame *, const aji_frame *,
                       double, const aji_frame *, void *);
+    int (*infer_rife_with_scene)(aji_ctx *, const aji_frame *, const aji_frame *,
+                      double, const aji_frame *, void *, int);
+    int (*infer_rife_ids)(aji_ctx *, const aji_frame *, int64_t, const aji_frame *, int64_t, double, const aji_frame *, void *, int);
+    int (*temporal_radius)(aji_ctx *);
+    int (*ingest)(aji_ctx *, const aji_frame *, uint64_t, void *);
+    int (*infer_seq)(aji_ctx *, uint64_t, const aji_frame *, void *);
+    void (*temporal_reset)(aji_ctx *);
     const char *(*last_error)(aji_ctx *);
     void (*destroy)(aji_ctx **);
+};
+
+/* aji_create_params with owned strings, to re-create a context on another
+ * backend (the TensorRT-RTX -> TensorRT fallback). */
+struct saved_params {
+    aji_create_params p;
+    std::string conf_path, model_dir, trtexec, trtexec_env, rife_model_dir,
+        engine_path;
+
+    explicit saved_params(const aji_create_params &in) : p(in)
+    {
+        keep(&p.conf_path, &conf_path);
+        keep(&p.model_dir, &model_dir);
+        keep(&p.trtexec, &trtexec);
+        keep(&p.trtexec_env, &trtexec_env);
+        keep(&p.rife_model_dir, &rife_model_dir);
+        keep(&p.engine_path, &engine_path);
+    }
+    saved_params(const saved_params &) = delete;
+
+private:
+    static void keep(const char **field, std::string *store)
+    {
+        if (*field) {
+            *store = *field;
+            *field = store->c_str();
+        }
+    }
 };
 
 /* The dispatcher's aji_ctx wraps the backend's. */
 struct aji_ctx {
     aji_backend be;
     aji_ctx *inner;
+    // TensorRT-RTX contexts can fall back to TensorRT (once, then stay)
+    bool rtx = false;
+    std::unique_ptr<saved_params> params;
+    int slot = 1;
 };
 
 static void logf_to(aji_log_fn log, void *opaque, int level,
@@ -71,35 +124,16 @@ static void logf_to(aji_log_fn log, void *opaque, int level,
     log(opaque, level, buf);
 }
 
-static std::string own_dir(void)
-{
-#ifdef _WIN32
-    HMODULE self = NULL;
-    GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
-                       GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                       (LPCSTR)&own_dir, &self);
-    char path[MAX_PATH] = {0};
-    GetModuleFileNameA(self, path, sizeof(path));
-    char *slash = strrchr(path, '\\');
-    if (slash)
-        *slash = 0;
-    return path;
-#else
-    Dl_info info = {};
-    if (!dladdr((void *)&own_dir, &info) || !info.dli_fname)
-        return ".";
-    char buf[4096];
-    snprintf(buf, sizeof(buf), "%s", info.dli_fname);
-    return dirname(buf);
-#endif
-}
+using ajicore::own_dir;
 
 static aji_lib lib_open(const std::string &path)
 {
 #ifdef _WIN32
     /* full path + search-own-dir flags so the backend's dependencies
      * (nvinfer_*, onnxruntime, DirectML) resolve from the same dir */
-    return LoadLibraryExA(path.c_str(), NULL,
+    /* wide: `path` is UTF-8, which the ANSI call would misread in a host
+     * without a UTF-8 manifest (mpv.net) on a non-ASCII install path */
+    return LoadLibraryExW(ajicore::widen_utf8(path).c_str(), NULL,
                           LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR |
                           LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
 #else
@@ -126,8 +160,15 @@ static void lib_close(aji_lib lib)
 }
 
 static bool load_backend(const char *stem, aji_backend *be,
-                         std::string *err)
+                         std::string *err, std::string *packs = nullptr)
 {
+    /* aji-runtime.json: the backend's TensorRT runtime comes from the
+     * shared runtime packs; load it first, by full path */
+    std::string loaded;
+    if (!ajicore::preload_backend_deps(stem, err, &loaded))
+        return false;
+    if (packs)
+        *packs = loaded;
 #ifdef _WIN32
     std::string path = own_dir() + "\\" + stem + ".dll";
 #else
@@ -168,6 +209,23 @@ static bool load_backend(const char *stem, aji_backend *be,
     SYM(resize,       "aji_resize");
     SYM(poll,         "aji_poll");
     SYM(infer_rife,   "aji_infer_rife");
+    // Optional: do not make old backends unusable for existing callers.
+    *(void **)&be->infer_rife_with_scene = lib_sym(be->lib, "aji_infer_rife_with_scene");
+    *(void **)&be->infer_rife_ids = lib_sym(be->lib, "aji_infer_rife_ids");
+    *(void **)&be->rife_enhanced_scene = lib_sym(be->lib, "aji_rife_enhanced_scene");
+    // Optional too: aji_resize_frame is TensorRT-only (DirectML has none);
+    // aji_frame_diff is in every backend since its DirectML port.
+    *(void **)&be->resize_frame = lib_sym(be->lib, "aji_resize_frame");
+    // aji_copy_frame: Vulkan frames only (aji_vk)
+    *(void **)&be->copy_frame = lib_sym(be->lib, "aji_copy_frame");
+    *(void **)&be->frame_diff = lib_sym(be->lib, "aji_frame_diff");
+    // DirectML only; the forwarders below stand in for the rest
+    *(void **)&be->frame_diff_marked = lib_sym(be->lib, "aji_frame_diff_marked");
+    *(void **)&be->d3d11_mark = lib_sym(be->lib, "aji_d3d11_mark");
+    SYM(temporal_radius, "aji_temporal_radius");
+    SYM(ingest,       "aji_ingest");
+    SYM(infer_seq,    "aji_infer_seq");
+    SYM(temporal_reset, "aji_temporal_reset");
     SYM(last_error,   "aji_last_error");
     SYM(destroy,      "aji_destroy");
 #undef SYM
@@ -197,42 +255,187 @@ extern "C" AJI_EXPORT aji_ctx *aji_create(const aji_create_params *params)
         lower.push_back((char)tolower((unsigned char)ch));
 
     const char *stem = "aji_trt";
-    if (lower == "directml") {
+    if (lower == "tensorrt-rtx" || lower == "tensorrt_rtx" ||
+        lower == "trt-rtx" || lower == "trtrtx") {
+        stem = "aji_trtrtx";
+    } else if (lower == "directml") {
         stem = "aji_dml";
+    } else if (lower == "vulkan" || lower == "vk") {
+        stem = "aji_vk";
     } else if (lower == "ncnn") {
         logf_to(params->log, params->log_opaque, 2,
                 "backend=NCNN is retired; using DirectML instead");
         stem = "aji_dml";
     }
 
+    const bool rtx = !strcmp(stem, "aji_trtrtx");
     aji_backend be = {};
     std::string err;
-    if (!load_backend(stem, &be, &err)) {
-        logf_to(params->log, params->log_opaque, 0,
+    aji_ctx *inner = nullptr;
+    std::string packs;
+    const bool vk = !strcmp(stem, "aji_vk");
+    if (!load_backend(stem, &be, &err, &packs)) {
+        logf_to(params->log, params->log_opaque, rtx || vk ? 2 : 0,
                 "backend %s (%s): %s", backend.c_str(), stem, err.c_str());
+    } else {
+        if (!packs.empty())
+            logf_to(params->log, params->log_opaque, 3,
+                    "runtime packs (aji-runtime.json): %s", packs.c_str());
+        logf_to(params->log, params->log_opaque, 3,
+                "backend: %s (%s)", backend.c_str(), stem);
+        if (params->async_build == 2) {
+            auto version = (int (*)(void))lib_sym(be.lib, "aji_stream_policy_version");
+            if (!version || version() != 1) {
+                logf_to(params->log, params->log_opaque, 0, "AJN_STREAM_POLICY_UNAVAILABLE");
+                lib_close(be.lib);
+                return nullptr;
+            }
+        }
+        inner = be.create(params);
+        if (!inner) {
+            lib_close(be.lib);
+            be.lib = nullptr;
+        }
+    }
+    // An addon streaming request must not build or switch inference backends.
+    if (!inner && params->async_build == 2)
+        return nullptr;
+#ifdef _WIN32
+    if (!inner && vk) {
+        // aji_vk missing or failing to start (its error is logged above): keep
+        // playing on DirectML. (Models without Vulkan kernels already fall back
+        // inside aji_vk, one at a time.)
+        logf_to(params->log, params->log_opaque, 1, "Vulkan failed to start; using DirectML instead");
+        be = {};
+        if (!load_backend("aji_dml", &be, &err)) {
+            logf_to(params->log, params->log_opaque, 0, "backend DirectML (aji_dml): %s", err.c_str());
+            return nullptr;
+        }
+        inner = be.create(params);
+        if (!inner) {
+            lib_close(be.lib);
+            return nullptr;
+        }
+        return new aji_ctx{be, inner, false, nullptr, params->slot};
+    }
+#endif
+    if (!inner && rtx) {
+        // TensorRT-RTX missing or failing (its error is logged above):
+        // keep playing on TensorRT
+        logf_to(params->log, params->log_opaque, 1,
+                "TensorRT-RTX failed to start; using TensorRT instead");
+        be = {};
+        if (!load_backend("aji_trt", &be, &err)) {
+            logf_to(params->log, params->log_opaque, 0,
+                    "backend TensorRT (aji_trt): %s", err.c_str());
+            return nullptr;
+        }
+        inner = be.create(params);
+        if (!inner) {
+            lib_close(be.lib);
+            return nullptr;
+        }
+        return new aji_ctx{be, inner, false, nullptr, params->slot};
+    }
+    if (!inner)
+        return nullptr;
+    aji_ctx *c = new aji_ctx{be, inner, rtx, nullptr, params->slot};
+    // conf mode only: a direct-mode engine is backend-specific anyway
+    if (rtx && params->conf_path)
+        c->params = std::make_unique<saved_params>(*params);
+    else
+        c->rtx = false;
+    return c;
+}
+
+/* TensorRT-RTX could not build or run an engine: replace the context with a
+ * TensorRT one created from the same parameters and slot. The caller then
+ * repeats the call that failed. Once only - the fallback is sticky. */
+static bool fall_back_to_trt(aji_ctx *c, const char *what)
+{
+    const aji_create_params &p = c->params->p;
+    const std::string why = c->be.last_error(c->inner);
+    c->rtx = false;  // one attempt per context
+    aji_backend be = {};
+    std::string err;
+    aji_ctx *inner = nullptr;
+    if (load_backend("aji_trt", &be, &err)) {
+        aji_create_params np = p;
+        np.slot = c->slot;
+        inner = be.create(&np);
+        if (!inner) {
+            lib_close(be.lib);
+            err = "aji_create failed";
+        }
+    }
+    if (!inner) {
+        logf_to(p.log, p.log_opaque, 1,
+                "TensorRT-RTX failed (%s: %s) and TensorRT is unavailable "
+                "(%s); continuing on TensorRT-RTX", what, why.c_str(),
+                err.c_str());
+        return false;
+    }
+    logf_to(p.log, p.log_opaque, 1,
+            "TensorRT-RTX failed (%s: %s); using TensorRT instead", what,
+            why.c_str());
+    c->be.destroy(&c->inner);
+    lib_close(c->be.lib);
+    c->be = be;
+    c->inner = inner;
+    c->params.reset();
+    return true;
+}
+
+/* A context on the caller's Vulkan device (aji.h): always aji_vk, whatever the
+ * conf's backend says, since only it takes Vulkan frames. No fallback: DirectML
+ * and TensorRT can't take these frames. */
+extern "C" AJI_EXPORT aji_ctx *aji_create_vk(const aji_create_params *params, const aji_vk_device *device)
+{
+    if (!params)
+        return nullptr;
+    aji_backend be = {};
+    std::string err;
+    if (!load_backend("aji_vk", &be, &err)) {
+        logf_to(params->log, params->log_opaque, 0, "Vulkan frames (aji_vk): %s", err.c_str());
         return nullptr;
     }
-    logf_to(params->log, params->log_opaque, 3,
-            "backend: %s (%s)", backend.c_str(), stem);
-
-    aji_ctx *inner = be.create(params);
+    auto create_vk = (aji_ctx * (*)(const aji_create_params *, const aji_vk_device *)) lib_sym(be.lib, "aji_create_vk");
+    if (!create_vk) {
+        logf_to(params->log, params->log_opaque, 0, "Vulkan frames: this aji_vk has no aji_create_vk");
+        lib_close(be.lib);
+        return nullptr;
+    }
+    aji_ctx *inner = create_vk(params, device);
     if (!inner) {
         lib_close(be.lib);
         return nullptr;
     }
-    aji_ctx *c = new aji_ctx{be, inner};
-    return c;
+    logf_to(params->log, params->log_opaque, 3, "backend: Vulkan frames (aji_vk)");
+    return new aji_ctx{be, inner, false, nullptr, params->slot};
 }
 
 extern "C" AJI_EXPORT int aji_set_slot(aji_ctx *c, int slot)
 {
-    return c->be.set_slot(c->inner, slot);
+    int r = c->be.set_slot(c->inner, slot);
+    if (r == AJI_OK)
+        c->slot = slot;
+    return r;
 }
 
 extern "C" AJI_EXPORT int aji_configure(aji_ctx *c, int w, int h, double fps,
                                         int *out_w, int *out_h)
 {
-    return c->be.configure(c->inner, w, h, fps, out_w, out_h);
+    int r = c->be.configure(c->inner, w, h, fps, out_w, out_h);
+    // An engine that won't build or load (blocking, or after a background
+    // build: aji_trtrtx reports that once as an error instead of
+    // passthrough). Repeat the call either way: on TensorRT after the
+    // fallback, or - if TensorRT can't be loaded - on TensorRT-RTX again,
+    // which then degrades to passthrough like aji_trt (async mode).
+    if (r == AJI_ERR_ENGINE && c->rtx) {
+        fall_back_to_trt(c, "engine");
+        r = c->be.configure(c->inner, w, h, fps, out_w, out_h);
+    }
+    return r;
 }
 
 extern "C" AJI_EXPORT int aji_infer(aji_ctx *c, const aji_frame *in,
@@ -271,9 +474,52 @@ extern "C" AJI_EXPORT int aji_rife_factor(aji_ctx *c, int *num, int *den)
     return c->be.rife_factor(c->inner, num, den);
 }
 
+extern "C" AJI_EXPORT int aji_reuse_held_frames_for_config(const char *conf_path)
+{
+    if (!conf_path || !conf_path[0])
+        return 1;
+    AjiConf conf;
+    std::string err;
+    if (!aji_conf_load(conf_path, &conf, &err))
+        return 1;
+    return conf.reuse_held_frames ? 1 : 0;
+}
+
+extern "C" AJI_EXPORT int aji_rife_factor_for_config(
+    const aji_create_params *params, int w, int h, double fps, int *num,
+    int *den)
+{
+    // Mirrors the backends' aji_configure: the same conf parse and chain
+    // selection, and RIFE only with a rife model dir.
+    if (!params || !params->conf_path || !params->conf_path[0])
+        return 0;
+    AjiConf conf;
+    std::string err;
+    if (!aji_conf_load(params->conf_path, &conf, &err))
+        return 0;
+    const int slot = params->slot >= 0 ? params->slot : 1;
+    const std::string model_dir = params->model_dir ? params->model_dir : ".";
+    const AjiChainConf *chain =
+        aji_select_chain(conf, slot, model_dir, w, h, fps, nullptr);
+    if (!chain || !chain->rife || !params->rife_model_dir ||
+        !params->rife_model_dir[0])
+        return 0;
+    if (num)
+        *num = chain->rife_factor_num;
+    if (den)
+        *den = chain->rife_factor_den;
+    return 1;
+}
+
 extern "C" AJI_EXPORT int aji_rife_before_upscale(aji_ctx *c)
 {
     return c->be.rife_before_upscale(c->inner);
+}
+
+extern "C" AJI_EXPORT int aji_rife_enhanced_scene(aji_ctx *c)
+{
+    return c && c->be.rife_enhanced_scene &&
+           c->be.rife_enhanced_scene(c->inner);
 }
 
 extern "C" AJI_EXPORT int aji_pre_resize(aji_ctx *c, int *work_w, int *work_h)
@@ -287,6 +533,61 @@ extern "C" AJI_EXPORT int aji_resize(aji_ctx *c, const aji_frame *in,
     return c->be.resize(c->inner, in, out, cu_stream);
 }
 
+extern "C" AJI_EXPORT int aji_resize_frame(aji_ctx *c, const aji_frame *in,
+                                           const aji_frame *out, void *cu_stream)
+{
+    if (!c || !c->be.resize_frame)
+        return AJI_ERR;
+    return c->be.resize_frame(c->inner, in, out, cu_stream);
+}
+
+extern "C" AJI_EXPORT int aji_copy_frame(aji_ctx *c, const aji_frame *in, const aji_frame *out)
+{
+    if (!c || !c->be.copy_frame)
+        return AJI_ERR;
+    return c->be.copy_frame(c->inner, in, out);
+}
+
+extern "C" AJI_EXPORT int aji_frame_diff(aji_ctx *c, const aji_frame *a,
+                                         const aji_frame *b,
+                                         aji_frame_diff_result *out,
+                                         void *cu_stream)
+{
+    if (!c || !c->be.frame_diff)
+        return AJI_ERR;
+    return c->be.frame_diff(c->inner, a, b, out, cu_stream);
+}
+
+extern "C" AJI_EXPORT uint64_t aji_d3d11_mark(aji_ctx *c)
+{
+    if (!c || !c->be.d3d11_mark)
+        return 0;
+    return c->be.d3d11_mark(c->inner);
+}
+
+// A backend without marks (TensorRT) needs none: the plain call, with its
+// stream. Waiting for everything is always safe, so it also stands in for
+// a DirectML backend older than marks.
+extern "C" AJI_EXPORT int aji_frame_diff_marked(aji_ctx *c, const aji_frame *a,
+                                                const aji_frame *b,
+                                                aji_frame_diff_result *out,
+                                                void *cu_stream, uint64_t mark)
+{
+    if (!c)
+        return AJI_ERR;
+    if (c->be.frame_diff_marked)
+        return c->be.frame_diff_marked(c->inner, a, b, out, cu_stream, mark);
+    if (!c->be.frame_diff)
+        return AJI_ERR;
+    return c->be.frame_diff(c->inner, a, b, out, cu_stream);
+}
+
+// For aji_held.cpp (not exported): whether c's backend can compare frames
+bool aji_dispatch_has_frame_diff(aji_ctx *c)
+{
+    return c && (c->be.frame_diff || c->be.frame_diff_marked);
+}
+
 extern "C" AJI_EXPORT int aji_poll(aji_ctx *c)
 {
     return c->be.poll(c->inner);
@@ -297,6 +598,64 @@ extern "C" AJI_EXPORT int aji_infer_rife(aji_ctx *c, const aji_frame *a,
                                          const aji_frame *out, void *cu_stream)
 {
     return c->be.infer_rife(c->inner, a, b, t, out, cu_stream);
+}
+
+extern "C" AJI_EXPORT int aji_rife_scene_supported(aji_ctx *c)
+{
+    return c && c->be.infer_rife_with_scene;
+}
+
+extern "C" AJI_EXPORT int aji_infer_rife_with_scene(aji_ctx *c, const aji_frame *a,
+                                         const aji_frame *b, double t,
+                                         const aji_frame *out, void *cu_stream,
+                                         int scene)
+{
+    if (!c || scene < -1 || scene > 1)
+        return AJI_ERR;
+    if (c->be.infer_rife_with_scene)
+        return c->be.infer_rife_with_scene(c->inner, a, b, t, out, cu_stream, scene);
+    // Default remains callable with an older backend. An explicit decision
+    // cannot silently fall back to a different scene detector.
+    return scene == -1 ? c->be.infer_rife(c->inner, a, b, t, out, cu_stream) : AJI_ERR;
+}
+
+extern "C" AJI_EXPORT int aji_rife_ids_supported(aji_ctx *c)
+{
+    return c && c->be.infer_rife_ids;
+}
+
+extern "C" AJI_EXPORT int aji_infer_rife_ids(aji_ctx *c, const aji_frame *a, int64_t a_id,
+                                             const aji_frame *b, int64_t b_id, double t,
+                                             const aji_frame *out, void *cu_stream, int scene)
+{
+    if (!c || scene < -1 || scene > 1)
+        return AJI_ERR;
+    if (c->be.infer_rife_ids)
+        return c->be.infer_rife_ids(c->inner, a, a_id, b, b_id, t, out, cu_stream, scene);
+    // an older backend, or one without the reuse: the ids are only a promise, so ignoring them is exact
+    return aji_infer_rife_with_scene(c, a, b, t, out, cu_stream, scene);
+}
+
+extern "C" AJI_EXPORT int aji_temporal_radius(aji_ctx *c)
+{
+    return c->be.temporal_radius(c->inner);
+}
+
+extern "C" AJI_EXPORT int aji_ingest(aji_ctx *c, const aji_frame *in,
+                                     uint64_t seq, void *cu_stream)
+{
+    return c->be.ingest(c->inner, in, seq, cu_stream);
+}
+
+extern "C" AJI_EXPORT int aji_infer_seq(aji_ctx *c, uint64_t seq,
+                                        const aji_frame *out, void *cu_stream)
+{
+    return c->be.infer_seq(c->inner, seq, out, cu_stream);
+}
+
+extern "C" AJI_EXPORT void aji_temporal_reset(aji_ctx *c)
+{
+    c->be.temporal_reset(c->inner);
 }
 
 extern "C" AJI_EXPORT const char *aji_last_error(aji_ctx *c)
@@ -313,4 +672,25 @@ extern "C" AJI_EXPORT void aji_destroy(aji_ctx **c)
     lib_close(ctx->be.lib);
     delete ctx;
     *c = nullptr;
+}
+
+extern "C" AJI_EXPORT int aji_stream_policy_version(void)
+{
+    // No backend has been selected. Callers of the dispatcher must use the
+    // config-aware query; backend libraries retain the original fixed probe.
+    return 0;
+}
+
+extern "C" AJI_EXPORT int aji_stream_policy_version_for_config(const char *path)
+{
+    std::string backend = "TensorRT";
+    if (path) {
+        AjiConf conf;
+        std::string error;
+        if (!aji_conf_load(path, &conf, &error)) return 0;
+        backend = conf.backend;
+    }
+    for (char &ch : backend) ch = (char)tolower((unsigned char)ch);
+    return backend == "tensorrt-rtx" || backend == "tensorrt_rtx" ||
+           backend == "trt-rtx" || backend == "trtrtx" ? 0 : 1;
 }
