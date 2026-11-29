@@ -47,7 +47,10 @@ This fork adds an offline encoding and Ubuntu runtime workflow:
   for what NVENC holds (8K output from 4x models fits in 12 GB). The generator
   selects NVENC split encoding for Ada (2) and Blackwell (3).
 - `src/aji_trt.cpp` fixes: buffers sized for every step, deferred RIFE keeps
-  the pre-RIFE resize in the chain, RIFE factor 1 means no RIFE.
+  the pre-RIFE resize in the chain, RIFE factor 1 means no RIFE. CUDA graph
+  updates use the loaded backend's kernel symbol after a reload.
+- `src/native/gconv.cuh`: the row-phase kernel takes a writable copy of its
+  tile parameters so the shared kernel body compiles with CUDA 13.5.
 - Models: one manifest, `scripts/runtime-models.tsv` (read through
   `scripts/model-assets.sh`), lists every packaged model with its SHA-256 and
   source; `deploy.sh` and the runtime packager both use it. Layout:
