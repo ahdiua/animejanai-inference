@@ -318,7 +318,7 @@ template<int N>
 __global__ void __launch_bounds__(128) k_row_phases(RowPhases<N> phases)
 {
     constexpr int KCH = 32, COUTP = 64, S = 1, IN = 0, OUT = 1, WARPS = 4, ACC = 0, SUMS = 0, BAT = 0;
-    const GParams &p = phases.row[blockIdx.z % N];
+    GParams p = phases.row[blockIdx.z % N];
     const unsigned grid_z = blockIdx.z / N;
 #include "native/gconv_tile.inl"
 }
