@@ -1777,6 +1777,8 @@ static bool find_frame_nodes(aji_ctx *c, const aji_frame &in, const aji_frame &o
             return false;
         // The source graph owns these immutable argument values for its lifetime. Only the
         // executable is updated, so tables, constants and the launch geometry stay valid.
+        // Use this backend's registered host symbol for runtime updates after a library reload.
+        binding.params.func = const_cast<void *>(kernel.symbol);
         std::copy_n(binding.params.kernelParams, kernel.nargs, binding.args.begin());
         graph.nodes.push_back(binding);
         found[i] = true;
