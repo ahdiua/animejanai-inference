@@ -19,7 +19,6 @@ on:
       - 'scripts/model-assets.sh'
       - 'sanity/test_package_download.py'
       - 'scripts/prune-prereleases.py'
-      - 'tools/convert_rife_fp16.py'
       - 'deploy.sh'
       - 'generate_cmd.sh'
       - 'README.md'

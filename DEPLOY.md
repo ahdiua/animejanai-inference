@@ -253,7 +253,7 @@ ls -lh build/libaji.so build/libaji_trt.so build/aji_harness build/aji_encode
 | `realesr-animevideov3-v0.2.5.0-fp16-dynamic.onnx` | 2004 | AnimeVideo-v3 原生 4× |
 | `2x_APISR_RRDB_GAN_fp16.onnx` | 2005 | APISR 2× RRDB GAN（`tools/prepare_apisr.py` 生成） |
 | `RealESRGAN_x4plus_anime_6B.onnx` | 2006 | Real-ESRGAN x4plus Anime 6B 原生 4×（fp32，动态 H/W） |
-| `rife/rife_v4.25.onnx`、`rife/rife_v4.26.onnx` | 2025, 2026, 3025, 3026, 自定义插帧 | fp16 RIFE，取自上游 `models-rife-fp16-1` 发布包 |
+| `rife/rife_v4.25.onnx`、`rife/rife_v4.26.onnx` | 2025, 2026, 3025, 3026, 自定义插帧 | fp16 RIFE，发布包和校验值见[模型清单](scripts/runtime-models.tsv) |
 
 原生 4× 表示 1080p → 8K；如需最终 4K，可在 `generate_cmd.sh` 的输出缩放中指定高度 2160。
 自定义 ONNX 可在 `--models` 菜单中通过 URL 或本地路径导入，保留原文件名，之后在生成器中

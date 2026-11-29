@@ -198,4 +198,5 @@ tools/convert_rife_fp16.py SRC_DIR DST_DIR [model.onnx ...]
 
 No model list converts every `*.onnx` in `SRC_DIR`. Needs `numpy` and `onnx`. The output is
 published under its own release tag, which the assembler pins separately as
-`RifeModelsVersion` (currently `models-rife-fp16-2`).
+`RifeModelsVersion`. The fork runtime pins its archive and model checksums in the
+[model manifest](../scripts/runtime-models.tsv).

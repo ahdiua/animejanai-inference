@@ -64,7 +64,7 @@ Models come from `scripts/runtime-models.tsv`, the manifest `deploy.sh
 --models` also installs from, and each staged file is checked against its
 pinned SHA-256. A model already in `--models-dir` (default `./onnx`, same
 relative paths) is used instead of downloading it. RIFE v4.25/v4.26 are
-extracted from upstream's `models-rife-fp16-1` archive (downloaded once).
+extracted from the upstream archive pinned in the [manifest](../../scripts/runtime-models.tsv).
 APISR 2x RRDB GAN (Slot 2005) is taken from `--models-dir`, then the
 repository `models/` directory, or else prepared by `tools/prepare_apisr.py`
 in an isolated Python environment. Real-ESRGAN x4plus Anime 6B (Slot 2006) is

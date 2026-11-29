@@ -175,8 +175,8 @@ chain_1_rife_before_upscale=yes
 ## 模型来源
 
 模型清单（文件名、SHA256、下载地址）见 [`scripts/runtime-models.tsv`](scripts/runtime-models.tsv)，
-`deploy.sh --models` 与 Runtime 打包共用。RIFE v4.25 / v4.26 取自上游发布的 fp16 模型包
-（`models-rife-fp16-1`）。APISR 2× RRDB GAN 由 `tools/prepare_apisr.py` 从
+`deploy.sh --models` 与 Runtime 打包共用。RIFE v4.25 / v4.26 取自清单指定的上游 fp16 模型包。
+APISR 2× RRDB GAN 由 `tools/prepare_apisr.py` 从
 [Xenova 的 FP16 ONNX 导出](https://huggingface.co/Xenova/2x_APISR_RRDB_GAN_generator-onnx)
 固定版本生成（适配为 `input` / `output`、FP16、NCHW、batch=1）。Real-ESRGAN x4plus Anime 6B
 使用 [deepghs 的 ONNX 导出](https://huggingface.co/deepghs/imgutils-models)（fp32，动态 H/W）。
