@@ -5,6 +5,8 @@
 #include <string>
 #include <vector>
 
+#include "native/ops.h"
+
 struct AjiModelConf {
     std::string name;                          // onnx base name; empty = none
     double resize_factor_before_upscale = 100.0;
@@ -42,6 +44,7 @@ struct AjiChainConf {
 
 struct AjiSlotConf {
     std::string profile_name = "New Profile";
+    ajinative::SpanPrecision span_precision = ajinative::SpanPrecision::Default;
     std::vector<AjiChainConf> chains;          // ordered by chain number
 };
 
@@ -56,6 +59,9 @@ struct AjiConf {
                                                // (aji_held_*); [global] reuse_held_frames=no
     std::map<int, AjiSlotConf> slots;
 };
+
+// ONNX basename for a RIFE selector. An empty result means the combination is unsupported.
+std::string aji_rife_model_name(int code, bool ensemble);
 
 // Loads path (missing file = built-in defaults only). Returns false only on
 // hard errors; *err gets the message.

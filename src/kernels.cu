@@ -2,7 +2,8 @@
  * Pre/post-processing and resize CUDA kernels for the aji shim.
  *
  * pre:    NV12/P010 -> fp16 NCHW RGB, Spline36 chroma upsample + matrix
- * post:   fp16 NCHW RGB -> NV12/P010, matrix + Spline36 chroma downsample
+ * post:   fp16 NCHW RGB -> NV12/P010, matrix + Spline36 chroma downsample (one kernel,
+ *         k_post_fused, where the 2x downsample's tiles fit; else three)
  * resize: Spline36 on fp16 NCHW RGB (chain resize steps)
  *
  * Resampling replicates zimg's compute_filter (what VapourSynth resize —
@@ -16,11 +17,17 @@
 #include <cuda_fp16.h>
 #include <math.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <string.h>
 
+#include <algorithm>
+#include <tuple>
+#include <type_traits>
+#include <utility>
 #include <vector>
 
 #include "aji.h"
+#include "frame_graph.h"
 #include "frame_diff.h"
 #include "kernels.h"
 #include "resample.h"
@@ -36,33 +43,60 @@ namespace {
 
 using aji_resample::chroma_shifts;
 
+constexpr int BLOCK_X = 32;
+constexpr int BLOCK_Y = 8;
+
 struct pass {
     int taps = 0, src = 0, dst = 0;
     const int *start = nullptr;   // [dst] first source index per output
     const float *wt = nullptr;    // [dst * taps], normalized
 };
 
-bool build_pass(pass *p, int src, int dst, double shift, int filter)
+bool upload_pass(pass *p, const aji_resample::weights &w)
 {
-    aji_resample::weights w = aji_resample::compute(src, dst, shift, filter);
-
     int *d_start = nullptr;
     float *d_wt = nullptr;
-    if (cudaMalloc(&d_start, dst * sizeof(int)) != cudaSuccess ||
+    if (cudaMalloc(&d_start, w.dst * sizeof(int)) != cudaSuccess ||
         cudaMalloc(&d_wt, w.wt.size() * sizeof(float)) != cudaSuccess) {
         cudaFree(d_start);
         return false;
     }
-    cudaMemcpy(d_start, w.start.data(), dst * sizeof(int),
+    cudaMemcpy(d_start, w.start.data(), w.dst * sizeof(int),
                cudaMemcpyHostToDevice);
     cudaMemcpy(d_wt, w.wt.data(), w.wt.size() * sizeof(float),
                cudaMemcpyHostToDevice);
     p->taps = w.taps;
-    p->src = src;
-    p->dst = dst;
+    p->src = w.src;
+    p->dst = w.dst;
     p->start = d_start;
     p->wt = d_wt;
     return true;
+}
+
+bool build_pass(pass *p, int src, int dst, double shift, int filter)
+{
+    return upload_pass(p, aji_resample::compute(src, dst, shift, filter));
+}
+
+bool build_pre_vertical(pass *p, const aji_resample::weights &w, int &tile_rows)
+{
+    int max_advance = 0;
+    for (size_t y = 0; y < w.start.size(); ++y) {
+        if (y && w.start[y] < w.start[y - 1]) {
+            fprintf(stderr, "[aji-trt] fused input plan: vertical tap start decreases at row %zu\n", y);
+            return false;
+        }
+        const size_t first = y - y % BLOCK_Y;
+        const int64_t advance = int64_t(w.start[y]) - w.start[first];
+        if (advance > BLOCK_Y / 2) {
+            fprintf(stderr, "[aji-trt] fused input plan: vertical tap span exceeds %d rows of advance at row %zu\n",
+                    BLOCK_Y / 2, y);
+            return false;
+        }
+        max_advance = std::max(max_advance, int(advance));
+    }
+    tile_rows = w.taps + max_advance;
+    return upload_pass(p, w);
 }
 
 void free_pass(pass *p)
@@ -80,8 +114,13 @@ struct aji_plan {
     int w = 0, h = 0;          // pre/post luma dims; resize: src dims
     int dw = 0, dh = 0;        // resize: dst dims
     pass ph, pv;
+    int pre_rows = 0;          // maximum verified tap range of a fused input tile
     float *tmp0 = nullptr;     // after the first pass
-    float *tmp1 = nullptr;     // after the second pass (pre/odd-width post)
+    float *tmp1 = nullptr;     // after the horizontal pass (post only)
+    // post in one kernel (k_post_fused): per tile column / row the luma range its taps read ([lo, hi],
+    // mirrored indices included), and the widest / tallest; null: the three-kernel path
+    int *fx = nullptr, *fy = nullptr;
+    int frw = 0, frh = 0;
 };
 
 /* ---------------- device helpers ---------------- */
@@ -100,52 +139,46 @@ __device__ __forceinline__ float quant(float v, float qdiv, float qmax)
 
 /* ---------------- pre: NV12/P010 -> RGB fp16 ---------------- */
 
-// horizontal resample of interleaved raw chroma -> 2 planar fp32 (raw units)
+// Each block owns a tile of RGB pixels. Store one fp32 horizontal sum per column and
+// unmirrored chroma row in the tile's vertical tap range (including its halo).
 template <typename T>
-__global__ void k_uv_h(const uint8_t *uv, ptrdiff_t stride, int ch, pass px,
-                       float *dst)
+__global__ void k_pre_fused(const uint8_t *y_plane, ptrdiff_t y_stride,
+                            const uint8_t *uv_plane, ptrdiff_t uv_stride,
+                            pass px, pass py, aji_csp csp, __half *dst)
 {
+    extern __shared__ float2 horizontal[];
     const int x = blockIdx.x * blockDim.x + threadIdx.x;
-    const int y = blockIdx.y * blockDim.y + threadIdx.y;
-    if (x >= px.dst || y >= ch)
-        return;
-    const T *row = (const T *)(uv + (size_t)y * stride);
-    const float *w = px.wt + (size_t)x * px.taps;
-    const int s0 = px.start[x];
-    float u = 0.0f, v = 0.0f;
-    for (int j = 0; j < px.taps; j++) {
-        const int sx = mirr(s0 + j, px.src);
-        u += w[j] * row[2 * sx];
-        v += w[j] * row[2 * sx + 1];
+    const int y0 = blockIdx.y * blockDim.y, y = y0 + threadIdx.y;
+    const int first = py.start[y0];
+    const int last_y = min(y0 + (int)blockDim.y, py.dst) - 1;
+    const int rows = py.start[last_y] - first + py.taps;
+    if (x < px.dst) {
+        const int s0 = px.start[x];
+        const float *wt = px.wt + (size_t)x * px.taps;
+        for (int r = threadIdx.y; r < rows; r += blockDim.y) {
+            const int sy = mirr(first + r, py.src);
+            const T *row = (const T *)(uv_plane + (size_t)sy * uv_stride);
+            float u = 0.0f, v = 0.0f;
+            for (int j = 0; j < px.taps; ++j) {
+                const int sx = mirr(s0 + j, px.src);
+                u += wt[j] * row[2 * sx];
+                v += wt[j] * row[2 * sx + 1];
+            }
+            horizontal[r * blockDim.x + threadIdx.x] = make_float2(u, v);
+        }
     }
-    const size_t plane = (size_t)px.dst * ch, idx = (size_t)y * px.dst + x;
-    dst[idx] = u;
-    dst[plane + idx] = v;
-}
+    __syncthreads();
+    if (x >= px.dst || y >= py.dst) return;
 
-// Vertical chroma resample + matrix. Keep both accumulators in fp32, in the
-// same tap order as the separate pass; only the final RGB is rounded to fp16.
-// This avoids writing and rereading two full-resolution fp32 chroma planes.
-template <typename T>
-__global__ void k_pre_v_combine(const uint8_t *y_plane, ptrdiff_t y_stride,
-                              const float *uvf, int w, pass py, aji_csp csp,
-                              __half *dst)
-{
-    const int x = blockIdx.x * blockDim.x + threadIdx.x;
-    const int y = blockIdx.y * blockDim.y + threadIdx.y;
-    if (x >= w || y >= py.dst)
-        return;
-    const size_t plane = (size_t)w * py.dst, idx = (size_t)y * w + x;
-
-    const size_t uv_plane = (size_t)w * py.src;
+    const int row0 = py.start[y] - first;
     const float *wt = py.wt + (size_t)y * py.taps;
-    const int s0 = py.start[y];
     float u = 0.0f, v = 0.0f;
-    for (int j = 0; j < py.taps; j++) {
-        const size_t pos = (size_t)mirr(s0 + j, py.src) * w + x;
-        u += wt[j] * uvf[pos];
-        v += wt[j] * uvf[uv_plane + pos];
+    for (int j = 0; j < py.taps; ++j) {
+        const float2 uv = horizontal[(row0 + j) * blockDim.x + threadIdx.x];
+        u += wt[j] * uv.x;
+        v += wt[j] * uv.y;
     }
+    const size_t plane = (size_t)px.dst * py.dst, idx = (size_t)y * px.dst + x;
 
     const T *yrow = (const T *)(y_plane + (size_t)y * y_stride);
     const float Y = ((float)yrow[x] - csp.yoff) / csp.yscale;
@@ -166,7 +199,6 @@ __global__ void k_pre_v_combine(const uint8_t *y_plane, ptrdiff_t y_stride,
 /* ---------------- post: RGB fp16 -> NV12/P010 ---------------- */
 
 // matrix + luma quantize; chroma (normalized units) to 2 planar fp32
-// Retained for odd widths, where the horizontal ratio is not 2:1.
 template <typename T>
 __global__ void k_post_matrix(const __half *src, int w, int h, aji_csp csp,
                               float qdiv, float qmax,
@@ -207,64 +239,6 @@ __global__ void k_h_f32(const float *src, int h, pass px, float *dst)
     dst[(size_t)blockIdx.z * px.dst * h + (size_t)y * px.dst + x] = a;
 }
 
-// Matrix + luma quantize + horizontal chroma downsample. Keep the matrix
-// results in shared fp32 storage so the arithmetic/rounding matches the old
-// separate matrix and horizontal passes without full-resolution UV scratch.
-template <typename T>
-__global__ void k_post_matrix_h(const __half *src, int w, int h, aji_csp csp,
-                                float qdiv, float qmax,
-                                uint8_t *y_plane, ptrdiff_t y_stride,
-                                pass px, float *dst)
-{
-    const int x = blockIdx.x * blockDim.x + threadIdx.x;
-    const int y = blockIdx.y * blockDim.y + threadIdx.y;
-    const int bx = blockIdx.x * blockDim.x;
-    // The even-width 2:1 weight table advances exactly two source pixels
-    // per output. Include the halo needed by every output in this block.
-    const int base = px.start[bx];
-    const int pitch = 2 * blockDim.x + px.taps;
-    const size_t plane = (size_t)w * h;
-    extern __shared__ float uv_tile[];
-    float *su = uv_tile + threadIdx.y * pitch;
-    float *sv = uv_tile + (blockDim.y + threadIdx.y) * pitch;
-
-    if (y < h) {
-        for (int lx = threadIdx.x; lx < pitch; lx += blockDim.x) {
-            const int rawx = base + lx;
-            const int sx = mirr(rawx, w);
-            const size_t idx = (size_t)y * w + sx;
-            const float r = __half2float(src[idx]);
-            const float g = __half2float(src[plane + idx]);
-            const float b = __half2float(src[2 * plane + idx]);
-            const float Y = csp.kr * r + (1.0f - csp.kr - csp.kb) * g + csp.kb * b;
-            su[lx] = (b - Y) / (2.0f * (1.0f - csp.kb));
-            sv[lx] = (r - Y) / (2.0f * (1.0f - csp.kr));
-
-            // Halo pixels are shared by adjacent blocks. Only their owner
-            // writes luma, including when source taps mirror at an edge.
-            if (rawx >= 2 * bx && rawx < w &&
-                rawx < 2 * (bx + (int)blockDim.x)) {
-                T *yrow = (T *)(y_plane + (size_t)y * y_stride);
-                yrow[rawx] = (T)quant(Y * csp.yscale + csp.yoff, qdiv, qmax);
-            }
-        }
-    }
-    __syncthreads();
-    // Partial blocks must participate in the load and barrier above.
-    if (x >= px.dst || y >= h)
-        return;
-    const float *wt = px.wt + (size_t)x * px.taps;
-    const int s0 = px.start[x] - base;
-    float u = 0.0f, v = 0.0f;
-    for (int j = 0; j < px.taps; j++) {
-        u += wt[j] * su[s0 + j];
-        v += wt[j] * sv[s0 + j];
-    }
-    const size_t idx = (size_t)y * px.dst + x;
-    dst[idx] = u;
-    dst[(size_t)px.dst * h + idx] = v;
-}
-
 // vertical chroma resample + quantize + interleave
 template <typename T>
 __global__ void k_uv_v_store(const float *src, int cw, pass py, aji_csp csp,
@@ -287,6 +261,77 @@ __global__ void k_uv_v_store(const float *src, int cw, pass py, aji_csp csp,
     T *uvrow = (T *)(uv + (size_t)y * uv_stride);
     uvrow[2 * x]     = (T)quant(u * csp.cscale + csp.coff, qdiv, qmax);
     uvrow[2 * x + 1] = (T)quant(v * csp.cscale + csp.coff, qdiv, qmax);
+}
+
+// The three kernels above in one, per tile of PF_TX x PF_TY chroma samples. The luma region the tile's taps
+// read (fx / fy: [lo, hi] per tile column / row) goes through in groups of PF_RG rows: the matrix on each
+// pixel once (Y stored for the tile's own pixels, chroma into shared memory as fp32), then the group's
+// horizontal pass into the tile's columns; then the vertical pass. The same operations in the same order as
+// the three kernels: the same output.
+constexpr int PF_TX = 32, PF_TY = 16, PF_RG = 8;
+template <typename T>
+__global__ void __launch_bounds__(256) k_post_fused(const __half *src, int w, int h, aji_csp csp, float qdiv, float qmax,
+                                                    uint8_t *y_plane, ptrdiff_t y_stride, uint8_t *uv, ptrdiff_t uv_stride,
+                                                    pass px, pass py, const int *fx, const int *fy, int frw)
+{
+    extern __shared__ float pf_sm[];
+    const int cw = px.dst, ch = py.dst;
+    const int cx0 = blockIdx.x * PF_TX, cy0 = blockIdx.y * PF_TY;
+    const int ntx = min(PF_TX, cw - cx0), nty = min(PF_TY, ch - cy0);
+    const int lx = fx[2 * blockIdx.x], rw = fx[2 * blockIdx.x + 1] - lx + 1;
+    const int ly = fy[2 * blockIdx.y], rh = fy[2 * blockIdx.y + 1] - ly + 1;
+    float *us = pf_sm, *vs = us + PF_RG * frw;           // [PF_RG][frw]: a row group's chroma
+    float *hu = vs + PF_RG * frw, *hv = hu + PF_TX * rh;  // [rh][PF_TX]: after the horizontal pass
+    // this tile's own luma pixels (the last tile column / row also takes an odd width's / height's last one)
+    const int ox0 = 2 * cx0, ox1 = blockIdx.x == gridDim.x - 1 ? w : 2 * (cx0 + ntx);
+    const int oy0 = 2 * cy0, oy1 = blockIdx.y == gridDim.y - 1 ? h : 2 * (cy0 + nty);
+    const size_t plane = (size_t)w * h;
+    for (int r0 = 0; r0 < rh; r0 += PF_RG) {
+        const int ng = min(PF_RG, rh - r0);
+        for (int i = threadIdx.x; i < ng * rw; i += blockDim.x) {
+            const int ry = i / rw, rx = i % rw, x = lx + rx, y = ly + r0 + ry;
+            const size_t idx = (size_t)y * w + x;
+            const float r = __half2float(src[idx]);
+            const float g = __half2float(src[plane + idx]);
+            const float b = __half2float(src[2 * plane + idx]);
+            const float Y = csp.kr * r + (1.0f - csp.kr - csp.kb) * g + csp.kb * b;
+            if (x >= ox0 && x < ox1 && y >= oy0 && y < oy1) {
+                T *yrow = (T *)(y_plane + (size_t)y * y_stride);
+                yrow[x] = (T)quant(Y * csp.yscale + csp.yoff, qdiv, qmax);
+            }
+            us[ry * frw + rx] = (b - Y) / (2.0f * (1.0f - csp.kb));
+            vs[ry * frw + rx] = (r - Y) / (2.0f * (1.0f - csp.kr));
+        }
+        __syncthreads();
+        for (int i = threadIdx.x; i < ng * ntx; i += blockDim.x) {
+            const int ry = i / ntx, xc = i % ntx, x = cx0 + xc;
+            const float *wt = px.wt + (size_t)x * px.taps;
+            const int s0 = px.start[x];
+            float a = 0.0f, c = 0.0f;
+            for (int j = 0; j < px.taps; j++) {
+                const int k = ry * frw + mirr(s0 + j, px.src) - lx;
+                a += wt[j] * us[k];
+                c += wt[j] * vs[k];
+            }
+            hu[(r0 + ry) * PF_TX + xc] = a;
+            hv[(r0 + ry) * PF_TX + xc] = c;
+        }
+        __syncthreads();
+    }
+    for (int i = threadIdx.x; i < nty * ntx; i += blockDim.x) {
+        const int yc = i / ntx, xc = i % ntx, y = cy0 + yc, x = cx0 + xc;
+        const float *wt = py.wt + (size_t)y * py.taps;
+        const int s0 = py.start[y];
+        float u = 0.0f, v = 0.0f;
+        for (int j = 0; j < py.taps; j++) {
+            const int k = (mirr(s0 + j, py.src) - ly) * PF_TX + xc;
+            u += wt[j] * hu[k];
+            v += wt[j] * hv[k];
+        }
+        T *uvrow = (T *)(uv + (size_t)y * uv_stride);
+        uvrow[2 * x]     = (T)quant(u * csp.cscale + csp.coff, qdiv, qmax);
+        uvrow[2 * x + 1] = (T)quant(v * csp.cscale + csp.coff, qdiv, qmax);
+    }
 }
 
 /* -------- 4:4:4 16-bit planar: pure matrix, no resampling -------- */
@@ -420,7 +465,10 @@ static void plan_destroy_inner(aji_plan *p)
     free_pass(&p->pv);
     cudaFree(p->tmp0);
     cudaFree(p->tmp1);
+    cudaFree(p->fx);
+    cudaFree(p->fy);
     p->tmp0 = p->tmp1 = nullptr;
+    p->fx = p->fy = nullptr;
 }
 
 extern "C" void aji_plan_destroy(aji_plan *p)
@@ -443,13 +491,49 @@ extern "C" aji_plan *aji_pre_plan_create(int format, int w, int h, int siting,
     double sx, sy;
     chroma_shifts(siting, true, &sx, &sy);
     if (!build_pass(&p->ph, cw, w, sx, filter) ||
-        !build_pass(&p->pv, ch, h, sy, filter) ||
-        cudaMalloc(&p->tmp0, (size_t)2 * w * ch * sizeof(float)) != cudaSuccess) {
+        !build_pre_vertical(&p->pv, aji_resample::compute(ch, h, sy, filter), p->pre_rows)) {
         aji_plan_destroy(p);
         return nullptr;
     }
     return p;
 }
+
+namespace {
+
+int mirr_host(int i, int n)
+{
+    i = i < 0 ? -i - 1 : i;
+    i = i >= n ? 2 * n - 1 - i : i;
+    return i < 0 ? 0 : i >= n ? n - 1 : i;
+}
+
+// Per tile of `tile` outputs: the source range [lo, hi] its taps read (mirrored), into lohi (2 per tile);
+// the largest range; false where a tile's range doesn't cover its own source pixels (2 per output, the
+// last tile to the end) or would be larger than `cap`.
+bool post_ranges(const aji_resample::weights &wt, int tile, int cap, std::vector<int> *lohi, int *maxr)
+{
+    const int nt = (wt.dst + tile - 1) / tile;
+    lohi->assign((size_t)nt * 2, 0);
+    *maxr = 0;
+    for (int t = 0; t < nt; t++) {
+        const int x0 = t * tile, x1 = std::min(wt.dst, x0 + tile);
+        int lo = wt.src, hi = -1;
+        for (int x = x0; x < x1; x++)
+            for (int j = 0; j < wt.taps; j++) {
+                const int k = mirr_host(wt.start[x] + j, wt.src);
+                lo = std::min(lo, k);
+                hi = std::max(hi, k);
+            }
+        const int own1 = t == nt - 1 ? wt.src - 1 : 2 * x1 - 1;
+        if (lo > 2 * x0 || hi < own1 || hi - lo + 1 > cap) return false;
+        (*lohi)[2 * t] = lo;
+        (*lohi)[2 * t + 1] = hi;
+        *maxr = std::max(*maxr, hi - lo + 1);
+    }
+    return true;
+}
+
+} // namespace
 
 extern "C" aji_plan *aji_post_plan_create(int format, int w, int h, int siting,
                                           int filter)
@@ -462,12 +546,29 @@ extern "C" aji_plan *aji_post_plan_create(int format, int w, int h, int siting,
     const int cw = w >> 1, ch = h >> 1;
     double sx, sy;
     chroma_shifts(siting, false, &sx, &sy);
-    const int scratch_width = (w & 1) ? w : cw;
     if (!build_pass(&p->ph, w, cw, sx, filter) ||
-        !build_pass(&p->pv, h, ch, sy, filter) ||
-        cudaMalloc(&p->tmp0, (size_t)2 * scratch_width * h * sizeof(float)) != cudaSuccess ||
-        ((w & 1) && cudaMalloc(&p->tmp1, (size_t)2 * cw * h * sizeof(float))
-                       != cudaSuccess)) {
+        !build_pass(&p->pv, h, ch, sy, filter)) {
+        aji_plan_destroy(p);
+        return nullptr;
+    }
+    // the fused kernel where its tiles' regions are those of a 2x downsample (2 * tile + taps, up to 32
+    // taps) and cover the tiles' own luma; else the three kernels and their fp32 intermediates
+    std::vector<int> lx, ly;
+    int rw = 0, rh = 0;
+    const aji_resample::weights wx = aji_resample::compute(w, cw, sx, filter), wy = aji_resample::compute(h, ch, sy, filter);
+    if (cw > 0 && ch > 0 && post_ranges(wx, PF_TX, 2 * PF_TX + 34, &lx, &rw) && post_ranges(wy, PF_TY, 2 * PF_TY + 34, &ly, &rh)) {
+        if (cudaMalloc(&p->fx, lx.size() * sizeof(int)) != cudaSuccess || cudaMalloc(&p->fy, ly.size() * sizeof(int)) != cudaSuccess) {
+            aji_plan_destroy(p);
+            return nullptr;
+        }
+        cudaMemcpy(p->fx, lx.data(), lx.size() * sizeof(int), cudaMemcpyHostToDevice);
+        cudaMemcpy(p->fy, ly.data(), ly.size() * sizeof(int), cudaMemcpyHostToDevice);
+        p->frw = rw;
+        p->frh = rh;
+        return p;
+    }
+    if (cudaMalloc(&p->tmp0, (size_t)2 * w * h * sizeof(float)) != cudaSuccess ||
+        cudaMalloc(&p->tmp1, (size_t)2 * cw * h * sizeof(float)) != cudaSuccess) {
         aji_plan_destroy(p);
         return nullptr;
     }
@@ -493,8 +594,6 @@ extern "C" aji_plan *aji_resize_plan_create(int sw, int sh, int dw, int dh)
 
 /* ---------------- runs ---------------- */
 
-#define BLOCK_X 32
-#define BLOCK_Y 8
 #define GRID(w, h, d) dim3(((w) + BLOCK_X - 1) / BLOCK_X, \
                            ((h) + BLOCK_Y - 1) / BLOCK_Y, (d)), \
                       dim3(BLOCK_X, BLOCK_Y)
@@ -505,23 +604,15 @@ extern "C" int aji_run_pre(aji_plan *p,
                            const aji_csp *csp, void *dst_f16, void *stream)
 {
     cudaStream_t s = (cudaStream_t)stream;
-    const int w = p->w, h = p->h, ch = h >> 1;
-    if (p->format == AJI_FMT_NV12) {
-        k_uv_h<uint8_t><<<GRID(w, ch, 1), 0, s>>>(
-            (const uint8_t *)uv_plane, uv_stride, ch, p->ph, p->tmp0);
-    } else {
-        k_uv_h<uint16_t><<<GRID(w, ch, 1), 0, s>>>(
-            (const uint8_t *)uv_plane, uv_stride, ch, p->ph, p->tmp0);
-    }
-    if (p->format == AJI_FMT_NV12) {
-        k_pre_v_combine<uint8_t><<<GRID(w, h, 1), 0, s>>>(
-            (const uint8_t *)y_plane, y_stride, p->tmp0, w, p->pv, *csp,
-            (__half *)dst_f16);
-    } else {
-        k_pre_v_combine<uint16_t><<<GRID(w, h, 1), 0, s>>>(
-            (const uint8_t *)y_plane, y_stride, p->tmp0, w, p->pv, *csp,
-            (__half *)dst_f16);
-    }
+    const size_t shared_bytes = size_t(p->pre_rows) * BLOCK_X * sizeof(float2);
+    if (p->format == AJI_FMT_NV12)
+        k_pre_fused<uint8_t><<<GRID(p->w, p->h, 1), shared_bytes, s>>>(
+            (const uint8_t *)y_plane, y_stride, (const uint8_t *)uv_plane, uv_stride,
+            p->ph, p->pv, *csp, (__half *)dst_f16);
+    else
+        k_pre_fused<uint16_t><<<GRID(p->w, p->h, 1), shared_bytes, s>>>(
+            (const uint8_t *)y_plane, y_stride, (const uint8_t *)uv_plane, uv_stride,
+            p->ph, p->pv, *csp, (__half *)dst_f16);
     return (int)cudaGetLastError();
 }
 
@@ -535,40 +626,79 @@ extern "C" int aji_run_post(aji_plan *p, const void *src_f16,
     const bool p010 = p->format == AJI_FMT_P010;
     const float qdiv = p010 ? 64.0f : 1.0f;
     const float qmax = p010 ? 1023.0f : 255.0f;
-    const size_t shared_bytes = (size_t)2 * BLOCK_Y *
-        (2 * BLOCK_X + p->ph.taps) * sizeof(float);
-    if (w & 1) {
-        if (p010) {
-            k_post_matrix<uint16_t><<<GRID(w, h, 1), 0, s>>>(
-                (const __half *)src_f16, w, h, *csp, qdiv, qmax,
-                (uint8_t *)y_plane, y_stride, p->tmp0);
-        } else {
-            k_post_matrix<uint8_t><<<GRID(w, h, 1), 0, s>>>(
-                (const __half *)src_f16, w, h, *csp, qdiv, qmax,
-                (uint8_t *)y_plane, y_stride, p->tmp0);
-        }
-        k_h_f32<<<GRID(cw, h, 2), 0, s>>>(p->tmp0, h, p->ph, p->tmp1);
-    } else if (p010) {
-        k_post_matrix_h<uint16_t><<<GRID(cw, h, 1), shared_bytes, s>>>(
-            (const __half *)src_f16, w, h, *csp, qdiv, qmax,
-            (uint8_t *)y_plane, y_stride, p->ph, p->tmp0);
-    } else {
-        k_post_matrix_h<uint8_t><<<GRID(cw, h, 1), shared_bytes, s>>>(
-            (const __half *)src_f16, w, h, *csp, qdiv, qmax,
-            (uint8_t *)y_plane, y_stride, p->ph, p->tmp0);
+    if (p->fx) {
+        const dim3 grid((cw + PF_TX - 1) / PF_TX, (ch + PF_TY - 1) / PF_TY);
+        const size_t sm = (size_t)(2 * PF_RG * p->frw + 2 * PF_TX * p->frh) * sizeof(float);
+        if (p010)
+            k_post_fused<uint16_t><<<grid, 256, sm, s>>>((const __half *)src_f16, w, h, *csp, qdiv, qmax, (uint8_t *)y_plane, y_stride,
+                                                         (uint8_t *)uv_plane, uv_stride, p->ph, p->pv, p->fx, p->fy, p->frw);
+        else
+            k_post_fused<uint8_t><<<grid, 256, sm, s>>>((const __half *)src_f16, w, h, *csp, qdiv, qmax, (uint8_t *)y_plane, y_stride,
+                                                        (uint8_t *)uv_plane, uv_stride, p->ph, p->pv, p->fx, p->fy, p->frw);
+        return (int)cudaGetLastError();
     }
-    const float *uvf = (w & 1) ? p->tmp1 : p->tmp0;
+    if (p010) {
+        k_post_matrix<uint16_t><<<GRID(w, h, 1), 0, s>>>(
+            (const __half *)src_f16, w, h, *csp, qdiv, qmax,
+            (uint8_t *)y_plane, y_stride, p->tmp0);
+    } else {
+        k_post_matrix<uint8_t><<<GRID(w, h, 1), 0, s>>>(
+            (const __half *)src_f16, w, h, *csp, qdiv, qmax,
+            (uint8_t *)y_plane, y_stride, p->tmp0);
+    }
+    k_h_f32<<<GRID(cw, h, 2), 0, s>>>(p->tmp0, h, p->ph, p->tmp1);
     if (p010) {
         k_uv_v_store<uint16_t><<<GRID(cw, ch, 1), 0, s>>>(
-            uvf, cw, p->pv, *csp, qdiv, qmax,
+            p->tmp1, cw, p->pv, *csp, qdiv, qmax,
             (uint8_t *)uv_plane, uv_stride);
     } else {
         k_uv_v_store<uint8_t><<<GRID(cw, ch, 1), 0, s>>>(
-            uvf, cw, p->pv, *csp, qdiv, qmax,
+            p->tmp1, cw, p->pv, *csp, qdiv, qmax,
             (uint8_t *)uv_plane, uv_stride);
     }
     return (int)cudaGetLastError();
 }
+
+namespace ajigraph {
+
+template<int Arg, class Signature, size_t... J>
+constexpr bool has_plane_pitches(std::index_sequence<J...>)
+{
+    return ((std::is_pointer_v<std::tuple_element_t<Arg + 2 * J, Signature>> &&
+             std::is_same_v<std::tuple_element_t<Arg + 2 * J + 1, Signature>, ptrdiff_t>) && ...);
+}
+
+template<int Arg, int FirstPlane, int Planes, class... Args>
+static PlaneKernel plane_kernel(void (*fn)(Args...), bool output, bool expected)
+{
+    static_assert(Arg + 2 * Planes <= sizeof...(Args) && sizeof...(Args) <= KernelArgs{}.size());
+    static_assert(has_plane_pitches<Arg, std::tuple<Args...>>(std::make_index_sequence<Planes>{}),
+                  "Each caller plane must be a pointer followed by a ptrdiff_t byte pitch");
+    return {reinterpret_cast<const void *>(fn), (int)sizeof...(Args), Arg, FirstPlane, Planes, output, expected};
+}
+
+template<class T>
+static void add_420_kernels(std::vector<PlaneKernel> &kernels, bool input, bool output, bool fused)
+{
+    kernels.push_back(plane_kernel<0, 0, 2>(k_pre_fused<T>, false, input));
+    kernels.push_back(plane_kernel<6, 0, 2>(k_post_fused<T>, true, output && fused));
+    kernels.push_back(plane_kernel<6, 0, 1>(k_post_matrix<T>, true, output && !fused));
+    kernels.push_back(plane_kernel<6, 1, 1>(k_uv_v_store<T>, true, output && !fused));
+}
+
+// These are all kernels that touch caller planes. The RGB/model kernels see only internal buffers.
+std::vector<PlaneKernel> conversion_kernels(int in_fmt, int out_fmt, const aji_plan *post)
+{
+    std::vector<PlaneKernel> kernels;
+    const bool fused = post && post->fx;
+    add_420_kernels<uint8_t>(kernels, in_fmt == AJI_FMT_NV12, out_fmt == AJI_FMT_NV12, fused);
+    add_420_kernels<uint16_t>(kernels, in_fmt == AJI_FMT_P010, out_fmt == AJI_FMT_P010, fused);
+    kernels.push_back(plane_kernel<0, 0, 3>(k_pre444, false, aji_format_is_444(in_fmt)));
+    kernels.push_back(plane_kernel<6, 0, 3>(k_post444, true, aji_format_is_444(out_fmt)));
+    return kernels;
+}
+
+}  // namespace ajigraph
 
 extern "C" int aji_run_resize(aji_plan *p, const void *src_f16, void *dst_f16,
                               void *stream)

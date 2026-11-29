@@ -22,16 +22,17 @@
 #include <vector>
 
 #include <cuda_runtime.h>
+#include "native/gact.h"
 
 namespace ajinative {
 
-enum class GAct { None = 0, Relu = 1, LRelu = 2, Gelu = 3 };  // GELU: exact (erf), divisor 1.4140625
 
 // Packed weights of one conv (all output chunks), device memory.
 struct GWeights {
     void *frag = nullptr;      // per output chunk: uint4[9][cin_pad/16][coutp/16][32]
     void *bias = nullptr;      // half2[cout_pad/2]
     int cin = 0, cin_pad = 0, cout = 0, cout_pad = 0, coutp = 0;  // coutp: channels per launch
+    size_t device_bytes = 0;  // successful packed coefficient and bias allocations
 };
 
 // w: [9][cin][cout] fp16 bits (taps ky*3+kx; ONNX OIHW transposed). bias: cout floats or null.
@@ -68,15 +69,29 @@ struct GConvArgs {
     // Optional: the output's channel sums (of the stored fp16 values) added to sums[cout_pad] (float,
     // zeroed by the caller); fp16 NHWC output only; the launch then runs unsplit.
     float *sums = nullptr;
+    // nb same-size images in one launch (NHWC stride-1 or stride-2 convs, no phase scatter, fp16 out): image b's
+    // src, dst and residuals are b whole images (IH x IW, H x W pixels at their strides) further on.
+    int nb = 1;
 };
 
-// Floats of workspace glaunch would use to split K for a (0: it would not split).
-size_t gworkspace(const GWeights &w, const GConvArgs &a);
+// Floats of workspace glaunch would use to split K for a (0: it would not split): with the variants 0-2 and
+// gvariant_for's, or with all_variants every variant's split.
+size_t gworkspace(const GWeights &w, const GConvArgs &a, bool all_variants = false);
+
+// Largest scratch a launch can use for any sub-tile up to largest, with the existing split cutoff.
+size_t gworkspace_for_subtiles(const GWeights &w, const GConvArgs &largest, size_t stock_limit);
+int gvariant_rows(int variant);
 
 bool gsupported(const GWeights &w, const GConvArgs &a, std::string *why = nullptr);
 int gvariant_count();
 // Runs all output chunks. variant < 0 picks the default.
 cudaError_t glaunch(const GWeights &w, const GConvArgs &a, int variant, cudaStream_t s);
+struct RowPhasePlan;
+// Plan four stride-1 R=4 output phases at model creation using the stock tile and scratch budget.
+RowPhasePlan gplan_row_phases(const GWeights &w, const GConvArgs &a, int variant, size_t available);
+cudaError_t glaunch_row_phases(const GWeights *const weights[4], const GConvArgs &a,
+                               const RowPhasePlan &plan, cudaStream_t s);
+
 // The variant the backends run for a, from its kernel bucket and the GPU generation (nothing is timed;
 // see gconv.cu).
 // AJI_NATIVE_GVARIANT=n overrides.

@@ -1,29 +1,5 @@
 # animejanai-inference
 
-Optional addon interfaces are documented in [docs/ADDON-API.md](docs/ADDON-API.md), including build dependencies, inactive behavior and qualification limits.
-
-A GPU inference engine for upscaling. `libaji` runs ONNX upscaling models, plus RIFE
-interpolation and temporal models, entirely on the GPU, with three backends: TensorRT and
-TensorRT-RTX (NVIDIA, through CUDA) and DirectML (Windows, any DirectX 12 GPU). Callers load it at
-runtime through one of two C ABIs, so they never link TensorRT:
-
-- **Video** (`include/aji.h`): GPU-resident YUV frames in, upscaled frames out, with chains,
-  RIFE and temporal models configured by `animejanai.conf`. `vf_animejanai` in the
-  [the-database/mpv](https://github.com/the-database/mpv) fork uses it for real-time playback, and
-  `aji_encode` uses it to upscale video files.
-- **Still images** (`include/aji_image.h`): 8-bit images of any size, tiled on the GPU.
-
-Because the player loads it at runtime, the backend and TensorRT version can change without
-rebuilding mpv, and on Windows the MSVC-built library coexists with a mingw-built mpv.
-
-Used by [mpv-AnimeJaNai](https://github.com/the-database/mpv-AnimeJaNai) (real-time playback),
-[VideoJaNai](https://github.com/the-database/VideoJaNai) (video files, through `aji_encode`),
-[MangaJaNai GUI](https://github.com/the-database/MangaJaNaiGUI) and
-[MangaJaNaiCLI](https://github.com/the-database/MangaJaNaiCLI) (manga and images), and
-[yosh](https://github.com/the-database/yosh)'s AI upscaling add-on.
-
----
-
 ## ✨ Fork 特色
 
 本 Fork 在上游基础上新增了离线压制与 Ubuntu 免安装 Runtime 的完整流程，让从零到出片
@@ -208,6 +184,38 @@ chain_1_rife_before_upscale=yes
 
 ---
 
+Optional addon interfaces are documented in [docs/ADDON-API.md](docs/ADDON-API.md), including build dependencies, inactive behavior and qualification limits.
+
+A GPU inference engine for upscaling. `libaji` runs ONNX upscaling models, plus RIFE
+interpolation and temporal models, entirely on the GPU, with three backends: TensorRT and
+TensorRT-RTX (NVIDIA, through CUDA) and DirectML (Windows, any DirectX 12 GPU). Callers load it at
+runtime through one of two C ABIs, so they never link TensorRT:
+
+- **Video** (`include/aji.h`): GPU-resident YUV frames in, upscaled frames out, with chains,
+  RIFE and temporal models configured by `animejanai.conf`. `vf_animejanai` in the
+  [the-database/mpv](https://github.com/the-database/mpv) fork uses it for real-time playback, and
+  `aji_encode` uses it to upscale video files.
+- **Still images** (`include/aji_image.h`): 8-bit images of any size, tiled on the GPU.
+
+Because the player loads it at runtime, the backend and TensorRT version can change without
+rebuilding mpv, and on Windows the MSVC-built library coexists with a mingw-built mpv.
+
+Used by [mpv-AnimeJaNai](https://github.com/the-database/mpv-AnimeJaNai) (real-time playback),
+[VideoJaNai](https://github.com/the-database/VideoJaNai) (video files, through `aji_encode`),
+[MangaJaNai GUI](https://github.com/the-database/MangaJaNaiGUI) and
+[MangaJaNaiCLI](https://github.com/the-database/MangaJaNaiCLI) (manga and images), and
+[yosh](https://github.com/the-database/yosh)'s AI upscaling add-on.
+
+### HD video precision
+
+On SM 89 (Ada) and SM 120, the native HD V3.1 Balanced and Performance SPANF3
+video models use alternating FP16 tile rows and a fused final gate and projection.
+The built-in HD slots select this path automatically. An explicit
+`native_span_precision=fp16` setting selects the same path. FP8 requires
+`native_span_precision=fp8` in a configured slot and a supported GPU. On SM 89
+and SM 120 it uses tuned tiles for packed body convolutions and the fused final
+gate and projection.
+
 ## Build (Linux)
 
 Needs CUDA toolkit 13.x and TensorRT 11.x (default path:
@@ -228,6 +236,40 @@ trtexec --onnx=models/<model>.onnx --fp16 \
 ```
 
 ## Harness (no player needed)
+
+For a headless before/after benchmark, run the same script on Windows or Linux:
+
+```sh
+python sanity/paired_bench.py --reference "$STOCK_LIB" --candidate "$NEW_LIB" \
+  --cuda-runtime "$CUDART" --models "$MODELS" --slot 1002 --output balanced.json
+```
+
+Pass the backend shared libraries directly (`aji_trt.dll` or `libaji_trt.so`).
+The default measures 1920×1080 NV12 to 3840×2160 P010 on 40 randomized,
+order-balanced pairs. Negative paired percentages mean lower latency on the
+candidate. Each arm's warm VRAM delta is measured in its own process with
+the caller's surfaces already allocated. The JSON includes raw pairs,
+wall-clock and stream-event medians, a 95% interval for the median paired
+percentage, and the selected model log. Use `--input-format` to time P010 or
+planar 4:4:4 input (`yuv444p16`, `yuv444p10msb`, or `yuv444p12msb`).
+`--raw-input` reads a tightly packed clip in the selected format. Without a clip
+both arms use the same deterministic texture. A 2× temporal model takes
+`--case temporal --scale 2 --conf model.conf --slot 1`. TemporalFix defaults to 1×.
+A same-build RTX 5090 control measured 0.18% lower latency for Balanced and 0.16% for Performance on the second-loaded arm, so use `--swap-load-order` to check this effect and treat differences under 1% as unresolved.
+
+To qualify a GPU you only have on a rented or hosted Linux machine, `sanity/gpu_check.py`
+does the whole job there: it fetches the CUDA 12.9 compiler and TensorRT 11.4 into a work
+folder, builds the backend for that GPU's architecture only at the revisions you name,
+downloads the shipped models, and runs the paired comparison over the HD, SD, TemporalFix,
+RIFE and image cases. It prints one summary table and keeps the raw pairs.
+
+```sh
+python3 sanity/gpu_check.py --root ~/aji-check --expect-sm 89 --base "$OLD_REVISION" --pull 153
+```
+
+`--expect-sm` stops before any download when the machine is not the GPU you asked for.
+`--compare head:all:HD --parity head:all` measures the tuned HD SPANF3 launch policy on an
+architecture that does not have it yet; `--help` lists the named builds.
 
 ```sh
 ffmpeg -i clip.mkv -frames:v 12 -pix_fmt p010le -f rawvideo in.raw
