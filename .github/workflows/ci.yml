@@ -74,6 +74,8 @@ jobs:
           path: build/CMakeFiles/*.yaml
 
   linux:
+    # The build image is private to upstream: a fork's token gets 403 pulling it
+    if: github.repository == 'the-database/animejanai-inference'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     container:

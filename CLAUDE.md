@@ -114,7 +114,9 @@ to a read-only preview; `--apply` performs deletions in `GITHUB_REPOSITORY` usin
 
 `scripts/package-ubuntu24-runtime.sh` builds on Ubuntu 24.04;
 `scripts/package-ubuntu24-runtime-local.sh` wraps it in Docker/Podman elsewhere.
-The inherited upstream workflows stay as they are: `ci.yml` only builds and
+The inherited upstream workflows stay as they are, except that `ci.yml` skips
+its `linux` job here (upstream's build image is private, so the pull gets 403;
+keep that `if:` when merging upstream): `ci.yml` only builds and
 tests, `build-linux.yml` (manual) builds upstream's library bundle, and
 `notify-downstream.yml` / `runtime-packs.yml` need upstream's
 `JANAI_BUMP_TOKEN` and do nothing useful here. Upstream's TensorRT pins do not
