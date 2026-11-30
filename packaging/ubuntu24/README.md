@@ -46,7 +46,8 @@ in a universal archive.
 The `Package Ubuntu 24.04 runtime` GitHub Actions workflow builds the `sm89`
 (Ada / RTX 40) and `sm120` (Blackwell / RTX 50) archives in parallel. After
 both packages pass checksum verification, every successful workflow run
-publishes them together as a GitHub release. Branch runs publish prereleases;
+publishes them together as a GitHub release. It is started by hand or by a tag,
+not by branch pushes: manual runs publish prereleases;
 `v*` tag pushes publish stable releases. Workflow dispatches may supply a custom
 prerelease tag; otherwise the workflow generates a unique tag from the run
 number, attempt, and commit.

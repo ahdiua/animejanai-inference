@@ -14,6 +14,7 @@ GPU_ARCH="89"
 OUTPUT_DIR="${PROJECT_ROOT}/dist"
 LOCAL_MODELS_DIR="${PROJECT_ROOT}/onnx"
 INSTALL_DEPS=0
+CHECK_ONLY=0
 KEEP_WORK=0
 PACKAGE_VERSION="${PACKAGE_VERSION:-}"
 
@@ -28,6 +29,8 @@ Options:
   --models-dir <path>         Prefer models from this directory before download
   --version <value>           Package version (default: git describe/commit)
   --install-deps              Install Ubuntu 24.04 build dependencies with apt
+  --check                     Build every target and run the CPU tests, without
+                              packaging (what fork-linux-ci.yml runs)
   --keep-work                 Keep the temporary work directory for inspection
   -h, --help                  Show this help
 
@@ -56,6 +59,10 @@ while (($#)); do
             ;;
         --install-deps)
             INSTALL_DEPS=1
+            shift
+            ;;
+        --check)
+            CHECK_ONLY=1
             shift
             ;;
         --keep-work)
@@ -166,12 +173,16 @@ install_dependencies() {
         echo "No CUDA 13 nvcc package was found in the NVIDIA repository." >&2
         return 1
     fi
+    # A check links libnvinfer only; trtexec and the other TensorRT libraries are
+    # packaged, not built against.
+    local -a tensorrt_packages=(tensorrt-dev libnvinfer-bin)
+    [[ "${CHECK_ONLY}" -eq 0 ]] || tensorrt_packages=(libnvinfer-dev)
     echo "Installing CUDA ${cuda_suffix//-/.} build components and TensorRT 11"
     run_root apt-get install -y --no-install-recommends \
         "cuda-nvcc-${cuda_suffix}" \
         "cuda-cudart-dev-${cuda_suffix}" \
         "cuda-driver-dev-${cuda_suffix}" \
-        tensorrt-dev libnvinfer-bin
+        "${tensorrt_packages[@]}"
     run_root ldconfig
     rm -rf "${dep_tmp}"
 }
@@ -209,7 +220,7 @@ if [[ -z "${TRTEXEC}" ]]; then
         fi
     done
 fi
-if [[ -z "${TRTEXEC}" ]]; then
+if [[ -z "${TRTEXEC}" && "${CHECK_ONLY}" -eq 0 ]]; then
     echo "trtexec was not found (install libnvinfer-bin)." >&2
     exit 1
 fi
@@ -252,6 +263,26 @@ cmake -B "${BUILD_DIR}" -S "${PROJECT_ROOT}" -G Ninja \
     -DCMAKE_BUILD_TYPE=Release \
     -DAJI_TRT_ROOT=/usr \
     -DCMAKE_CUDA_ARCHITECTURES="${GPU_ARCH}-real"
+
+if [[ "${CHECK_ONLY}" -eq 1 ]]; then
+    cmake --build "${BUILD_DIR}" --parallel "$(nproc)"
+    # CMake skips aji_encode silently when it cannot find FFmpeg
+    if [[ ! -x "${BUILD_DIR}/aji_encode" ]]; then
+        echo "aji_encode was not built." >&2
+        exit 1
+    fi
+    ctest --test-dir "${BUILD_DIR}" -L cpu --no-tests=error --output-on-failure
+    # aji_encode loads CUDA when first used: it must start without the driver
+    if readelf -d "${BUILD_DIR}/aji_encode" | grep -E 'NEEDED.*lib(cuda|cudart)[.]so'; then
+        echo "aji_encode links CUDA directly." >&2
+        exit 1
+    fi
+    LD_LIBRARY_PATH="${FFMPEG_ROOT}/lib:${BUILD_DIR}" \
+        "${BUILD_DIR}/aji_encode" --help >/dev/null
+    echo "Check passed: sm${GPU_ARCH} build and CPU tests (GPU tests were built, not run)."
+    exit 0
+fi
+
 cmake --build "${BUILD_DIR}" --parallel "$(nproc)" \
     --target aji aji_trt aji_encode aji_harness aji_kernel_test
 

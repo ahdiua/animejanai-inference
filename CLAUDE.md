@@ -96,10 +96,11 @@ packages include FFmpeg, CUDA/TensorRT runtime libraries, `trtexec`, the selecte
 TensorRT builder resource, models, and launchers. The host still needs a
 compatible NVIDIA driver.
 
-The workflow runs on matching `dev` source changes, manual dispatch, or a
-`v*` tag push. Successful branch/manual runs publish prereleases; tag pushes
-publish stable releases in this fork. A manual `release_tag` remains a
-prerelease. Pushing `main` alone does not trigger this workflow. For a release,
+The workflow runs on manual dispatch (`gh workflow run
+package-ubuntu24-runtime.yml -R ahdiua/animejanai-inference --ref dev`) or a
+`v*` tag push; pushing `dev` or `main` does not trigger it. Successful manual
+runs publish prereleases; tag pushes publish stable releases in this fork. A
+manual `release_tag` remains a prerelease. For a release,
 commit changes on `dev`, merge into `main`, create an annotated version tag on
 that merge, and push only the intended branches and tag to `origin`.
 
@@ -114,9 +115,13 @@ to a read-only preview; `--apply` performs deletions in `GITHUB_REPOSITORY` usin
 
 `scripts/package-ubuntu24-runtime.sh` builds on Ubuntu 24.04;
 `scripts/package-ubuntu24-runtime-local.sh` wraps it in Docker/Podman elsewhere.
-The inherited upstream workflows stay as they are, except that `ci.yml` skips
-its `linux` job here (upstream's build image is private, so the pull gets 403;
-keep that `if:` when merging upstream): `ci.yml` only builds and
+`.github/workflows/fork-linux-ci.yml` is the fork's Linux check on pull requests
+and pushes to `main` and `dev`: the script tests, then
+`package-ubuntu24-runtime.sh --install-deps --check` (every target for sm89 and
+`ctest -L cpu` on the packager's own dependencies; no package). It replaces
+`ci.yml`'s `linux` job, which is skipped here because upstream's build image is
+private (the pull gets 403); keep that `if:` when merging upstream.
+The other inherited upstream workflows stay as they are: `ci.yml` only builds and
 tests, `build-linux.yml` (manual) builds upstream's library bundle, and
 `notify-downstream.yml` / `runtime-packs.yml` need upstream's
 `JANAI_BUMP_TOKEN` and do nothing useful here. Upstream's TensorRT pins do not

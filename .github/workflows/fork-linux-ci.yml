@@ -1,0 +1,65 @@
+name: Fork Linux CI
+
+# Builds libaji, aji_encode and every test on Ubuntu 24.04 with the fork's own
+# dependencies, and runs the CPU and script tests. It stands in for ci.yml's linux
+# job, whose build image only upstream can pull. Hosted runners have no GPU, so the
+# GPU tests are built but not run. Publishes nothing.
+on:
+  pull_request:
+    paths: &build-inputs
+      - 'src/**'
+      - 'include/**'
+      - 'sanity/**'
+      - 'tools/**'
+      - 'cmake/**'
+      - 'scripts/**'
+      - 'packaging/ubuntu24/**'
+      - 'CMakeLists.txt'
+      - 'deploy.sh'
+      - 'generate_cmd.sh'
+      - '.github/workflows/fork-linux-ci.yml'
+  push:
+    branches: [main, dev]
+    paths: *build-inputs
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fork-linux-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  scripts:
+    # The workflow belongs to the fork; it does nothing if it ever reaches upstream.
+    if: github.repository == 'ahdiua/animejanai-inference'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Shell syntax
+        run: |
+          for script in deploy.sh generate_cmd.sh scripts/*.sh; do
+            bash -n "$script"
+          done
+      - name: Script tests
+        run: |
+          python3 sanity/test_generate_cmd.py
+          python3 sanity/test_deploy.py
+          python3 sanity/test_package_download.py
+          python3 sanity/test_prune_prereleases.py
+
+  build:
+    if: github.repository == 'ahdiua/animejanai-inference'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      # One architecture: the packaging workflow (manual / tags) builds both that ship
+      - name: Build and run the CPU tests
+        run: bash scripts/package-ubuntu24-runtime.sh --install-deps --check --gpu-arch 89
