@@ -1666,7 +1666,8 @@ extern "C" AJI_EXPORT int aji_configure(aji_ctx *c, int w, int h, double fps,
         c->steps.insert(c->steps.begin(), st);
         c->pre_resize_plan = nullptr;
         c->has_pre_resize = false;
-        for (std::string &line : c->log_steps) {
+        for (AjiLogStep &step : c->log_steps) {
+            std::string &line = step.text;
             const std::string tag = " (before RIFE)";
             if (line.size() > tag.size() &&
                 line.compare(line.size() - tag.size(), tag.size(), tag) == 0) {
