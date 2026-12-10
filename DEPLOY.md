@@ -220,14 +220,15 @@ cmake --build build -j$(nproc)
 ### 验证编译成功
 
 ```bash
-ls -lh build/libaji.so build/libaji_trt.so build/aji_harness build/aji_encode
+ls -lh build/libaji.so build/libaji_trt.so build/libaji_cuda.so build/aji_harness build/aji_encode
 ```
 
-应看到 4 个文件：
+应看到 5 个文件：
 | 文件 | 说明 |
 |------|------|
 | `libaji.so` | C ABI 调度器（mpv 加载用） |
 | `libaji_trt.so` | TensorRT + CUDA 推理后端 |
+| `libaji_cuda.so` | 不依赖 TensorRT 的 native CUDA 后端；仅在 `libaji_trt.so` 无法加载时由调度器回退使用（运行时包不包含它） |
 | `aji_harness` | 底层 Raw 帧推理测试工具 |
 | `aji_encode` | **端到端视频超分编码工具（主要使用这个）** |
 
@@ -446,6 +447,12 @@ Engine 现在首次使用时自动构建，不需要手工准备；旧安装请�
 确保运行 aji_encode 时在 animejanai-inference 项目目录下执行，
 或将 build/ 目录加入 LD_LIBRARY_PATH：
   export LD_LIBRARY_PATH=$(pwd)/build:$LD_LIBRARY_PATH
+
+源码构建中，如果 libaji_trt.so 本身能找到、但它依赖的 TensorRT（libnvinfer）
+加载失败，调度器会改用 build/libaji_cuda.so 并打印
+"TensorRT isn't available; using the CUDA native kernels alone (aji_cuda)"。
+此时打包的模型仍能运行，但自定义的非 native 模型会在 configure 时失败，
+native=off 被忽略。看到这行日志时，请按上面的方法修复 TensorRT 的库路径。
 ```
 
 ### Q7: NVENC 编码报错（Tesla / 数据中心 GPU）

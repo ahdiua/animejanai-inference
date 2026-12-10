@@ -225,8 +225,40 @@ __global__ void __launch_bounds__(WARPS * 32) k_gconv_rows(GParams p)
 
     // epilogue: lane holds pixels g, g+8 of rows warp * WR + r, channels n*8 + 2tq, +1
     const int g = lane >> 2, tq = lane & 3;
-    if (p.ksplit > 1 || p.outf) {
-        // fp32 partial sums to the workspace; k_gconv_reduce adds the bias and runs the epilogue
+    if (p.ksplit > 1 || (ACC && p.outf)) {
+        if constexpr (ACC) {
+            if (p.ksplit == 1) {
+                const half2 *bias = p.bias + och * COUTP / 2;
+#pragma unroll
+                for (int n = 0; n < NT; n++) {
+                    const float2 b = __half22float2(__ldg(bias + n * 4 + tq));
+#pragma unroll
+                    for (int r = 0; r < WR; r++)
+#pragma unroll
+                        for (int h = 0; h < 2; h++) {
+                            const int ox = tx0 + g + h * 8, oy = ty0 + warp * WR + r;
+                            if (oy >= p.H || ox >= p.W) continue;
+                            float2 f = make_float2(accf[r][n][2 * h] + b.x, accf[r][n][2 * h + 1] + b.y);
+                            const size_t pix = (size_t)oy * p.W + ox;
+                            const int ch = och * COUTP + n * 8 + tq * 2;
+                            if (p.r1f) {
+                                const float2 rv = *reinterpret_cast<const float2 *>(p.r1f + pix * p.r1fs + ch);
+                                f.x += rv.x;
+                                f.y += rv.y;
+                            }
+                            if (p.act == 1) {
+                                f.x = fmaxf(f.x, 0.f);
+                                f.y = fmaxf(f.y, 0.f);
+                            } else if (p.act == 2) {
+                                f.x = f.x < 0.f ? f.x * p.slopef : f.x;
+                                f.y = f.y < 0.f ? f.y * p.slopef : f.y;
+                            }
+                            *reinterpret_cast<float2 *>(p.dstf + pix * p.dstride + ch) = f;
+                        }
+                }
+                return;
+            }
+        }
 #pragma unroll
         for (int r = 0; r < WR; r++)
 #pragma unroll
@@ -318,9 +350,13 @@ template<int N>
 __global__ void __launch_bounds__(128) k_row_phases(RowPhases<N> phases)
 {
     constexpr int KCH = 32, COUTP = 64, S = 1, IN = 0, OUT = 1, WARPS = 4, ACC = 0, SUMS = 0, BAT = 0;
-    GParams p = phases.row[blockIdx.z % N];
+    const GParams &p = phases.row[blockIdx.z % N];
     const unsigned grid_z = blockIdx.z / N;
+    // p is const here and BAT is 0: nvcc 13.2 still checks the discarded if constexpr (BAT) block
+    // that moves p, so leave it out
+#define AJI_GCONV_NO_BAT
 #include "native/gconv_tile.inl"
+#undef AJI_GCONV_NO_BAT
 }
 
 template<int N>

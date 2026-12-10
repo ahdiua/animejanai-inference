@@ -1,12 +1,16 @@
 // Host-only checks for the capture key and per-plane argument rebinding.
+#include "core/env_switch.h"
 #include "frame_graph.h"
 #include <cstdio>
+#include <vector>
 
 #define CHECK(expr) do { if (!(expr)) { std::fprintf(stderr, "line %d: %s\n", __LINE__, #expr); return 1; } } while (0)
 
 int main()
 {
     aji_frame in{}, out{};
+    in.format = AJI_FMT_NV12;
+    in.siting = AJI_SITING_LEFT;
     const auto original = ajigraph::frame_key(in, out);
     for (aji_frame *frame : {&in, &out}) {
         for (auto field : {&aji_frame::width, &aji_frame::height, &aji_frame::format}) {
@@ -22,6 +26,14 @@ int main()
         ++(out.*field);
         CHECK(ajigraph::frame_key(in, out) == original);
         --(out.*field);
+    }
+    for (int format : {AJI_FMT_YUV444P16, AJI_FMT_YUV444P10MSB, AJI_FMT_YUV444P12MSB}) {
+        aji_frame planar = in;
+        planar.format = format;
+        planar.siting = AJI_SITING_LEFT;
+        const auto left = ajigraph::frame_key(planar, out);
+        planar.siting = AJI_SITING_CENTER;
+        CHECK(ajigraph::frame_key(planar, out) == left);
     }
     int pixels[4]{};
     out.plane[1] = &pixels[0]; out.stride[1] = 128;
@@ -44,5 +56,39 @@ int main()
     CHECK(args[0] == &pixels[0] && args[1] == &pixels[0] && args[6] == &pixels[0]);
     CHECK(args[2] == &next.plane[1] && args[3] == &next.stride[1]);
     CHECK(args[4] == &next.plane[2] && args[5] == &next.stride[2]);
+
+    // Argument values are kept by value and pointed at per update, so a node can move.
+    ajigraph::PlaneKernel owned{nullptr, 4, 0, 0, 1, false, true};
+    owned.size = {8, 8, 24, 4};
+    owned.align = {8, 8, 4, 4};
+    void *ptr = &pixels[2];
+    ptrdiff_t pitch = 256;
+    float csp[6] = {1, 2, 3, 4, 5, 6};
+    int width = 77;
+    void *src[4] = {&ptr, &pitch, csp, &width};
+    std::vector<ajigraph::ArgValues> nodes(1);
+    CHECK(owned.own(src, nodes[0]));
+    ptr = nullptr, pitch = 0, csp[0] = 0, width = 0;  // the source may change after the copy
+    nodes.resize(64);                                  // reallocates, moving the copy
+    ajigraph::KernelArgs moved{};
+    owned.point(nodes[0], moved.data());
+    CHECK(*(void **)moved[0] == &pixels[2] && *(ptrdiff_t *)moved[1] == 256);
+    CHECK(((float *)moved[2])[0] == 1 && ((float *)moved[2])[5] == 6 && *(int *)moved[3] == 77);
+    for (int i = 0; i < 4; ++i)
+        CHECK((unsigned char *)moved[i] >= nodes[0].bytes &&
+              (unsigned char *)moved[i] < nodes[0].bytes + sizeof(nodes[0].bytes));
+    owned.size[3] = 250;  // past the storage: refused, nothing copied
+    CHECK(!owned.own(src, nodes[1]));
+
+    // AJI_NO_GRAPH / AJI_NATIVE values
+    using ajicore::env_switch;
+    using ajicore::EnvSwitch;
+    CHECK(env_switch(nullptr) == EnvSwitch::Unset);
+    for (const char *v : {"", " ", "\t "})
+        CHECK(env_switch(v) == EnvSwitch::Unset);
+    for (const char *v : {"0", "0 ", " off", "FALSE", "no", "Off", "\tfalse\r\n"})
+        CHECK(env_switch(v) == EnvSwitch::Off);
+    for (const char *v : {"1", "yes", "2", "on", "o", "nope", "00", "0 0", "of"})
+        CHECK(env_switch(v) == EnvSwitch::On);
     return 0;
 }

@@ -34,7 +34,10 @@ struct Session {
         if (ctx) aji_img_destroy(&ctx);
     }
 };
-struct Page { int w, h, channels; };
+struct Page {
+    int w, h, channels;
+    int first_call_tiles = 0;  // Nonzero when the model's first upscale must complete this many tiles.
+};
 struct Progress {
     std::vector<std::pair<int,int>> calls;
     int cancel_at = 0;
@@ -82,15 +85,17 @@ std::vector<Bytes> pages(const std::string &path, int scale, int maximum, bool e
         aji_img_buffer in{p.w,p.h,p.channels,input_stride,input.data()};
         aji_img_buffer out{ow,oh,p.channels,output_stride,output.data()};
         Progress count;
-        // Cancellation happens before host delivery, including when the tail emits several strips.
-        if (outputs.empty() || (graphs && tiles >= 3 && xs.size() >= 2 && !cancelled_replay)) {
+        if (p.first_call_tiles) {
+            require(outputs.empty() && tiles == p.first_call_tiles, "expected first upscale with the requested tile count");
+        } else if (outputs.empty() || (graphs && tiles >= 3 && xs.size() >= 2 && !cancelled_replay)) {
+            // Cancellation happens before host delivery, including when the tail emits several strips.
             count.cancel_at = outputs.empty() ? 1 : 2;
             const auto before_cancel = aji_test_tile_graph_launches;
             require(aji_img_upscale(session.model,&in,&out,Progress::report,&count) == AJI_IMG_CANCELLED &&
                     count.calls.size() == size_t(count.cancel_at) && count.calls.back() == std::make_pair(count.cancel_at,tiles),
                     "wrong cancellation callback");
             if (count.cancel_at == 2) {
-                require(aji_test_tile_graph_launches == before_cancel + 1, "cancelled tile did not replay");
+                require(aji_test_tile_graph_launches == before_cancel + 2, "cancelled tiles did not replay");
                 cancelled_replay = true;
             }
             require(std::all_of(output.begin(),output.end(),[=](uint8_t v){ return v == guard; }), "cancelled output changed");
@@ -99,7 +104,7 @@ std::vector<Bytes> pages(const std::string &path, int scale, int maximum, bool e
         const auto before_graphs = aji_test_tile_graph_launches;
         require(aji_img_upscale(session.model,&in,&out,Progress::report,&count) == AJI_IMG_OK,
                 aji_img_last_error(session.ctx));
-        require(aji_test_tile_graph_launches - before_graphs == unsigned(graphs && tiles >= 3 ? tiles - 1 : 0),
+        require(aji_test_tile_graph_launches - before_graphs == unsigned(graphs && tiles >= 3 ? tiles : 0),
                 "unexpected tile graph launch count");
         require(count.calls.size() == size_t(tiles), "wrong callback count");
         for (int t = 0; t < tiles; ++t)
@@ -159,6 +164,8 @@ int main(int argc, char **argv)
             // Split-tail ESRGAN: revisit a cached geometry after a single tile and after a different tiled page.
             compare(directory, models[1], 512, true,
                     {{121,117,3}, {751,561,3}, {123,119,1}, {751,561,3}, {751,820,1}, {950,820,1}, {751,561,3}});
+        } else if (mode == "cold-esrgan") {
+            compare(directory, models[1], 512, true, {{704,896,3,4}});
         } else if (mode == "large") {
             for (const auto &model : models) {
                 const std::vector<int> sizes = model.scale == 4 ? std::vector<int>{512} : std::vector<int>{1536,2048};

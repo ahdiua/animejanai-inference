@@ -126,8 +126,10 @@ set_target_properties(aji_native_host PROPERTIES
 if(AJI_CUDA)
 add_library(aji_trt_common OBJECT src/aji_conf.cpp src/onnx_shape.cpp
     src/core/fileio.cpp src/core/runtime_packs.cpp src/core/tiling.cpp src/core/tiling_gpu.cu src/kernels.cu
+    src/core/cuda_util.cpp
     ${AJI_HALF_SOURCES})
 target_include_directories(aji_trt_common PRIVATE include)
+target_link_libraries(aji_trt_common PRIVATE CUDA::cudart)  # core/cuda_util
 set_target_properties(aji_trt_common PROPERTIES
     POSITION_INDEPENDENT_CODE ON
     CXX_VISIBILITY_PRESET hidden
@@ -166,6 +168,22 @@ set_target_properties(aji_trt PROPERTIES
     CXX_VISIBILITY_PRESET hidden
     CUDA_VISIBILITY_PRESET hidden)
 
+# aji_cuda: aji_trt's sources without TensorRT (AJI_NO_TRT): the native
+# kernels alone, needing only the NVIDIA driver. The dispatcher loads it
+# where aji_trt can't load (no TensorRT); AJI_IMG_CUDA for images. On Windows
+# cudart.lib binds to the driver's own runtime; on Linux the runtime is
+# linked statically, so no libcudart.so (it ships only in the TensorRT packs).
+add_library(aji_cuda SHARED src/aji_trt.cpp src/aji_img_trt.cpp
+    $<TARGET_OBJECTS:aji_trt_common> $<TARGET_OBJECTS:aji_native>)
+target_compile_definitions(aji_cuda PRIVATE AJI_NO_TRT)
+target_include_directories(aji_cuda PUBLIC include PRIVATE src)
+target_link_libraries(aji_cuda PRIVATE CUDA::cuda_driver
+    $<IF:$<PLATFORM_ID:Windows>,CUDA::cudart,CUDA::cudart_static>)
+set_target_properties(aji_cuda PROPERTIES
+    POSITION_INDEPENDENT_CODE ON
+    CXX_VISIBILITY_PRESET hidden
+    CUDA_VISIBILITY_PRESET hidden)
+
 # Optional observation module: neither aji nor aji_trt imports it. Its model
 # parser, allocations and kernels are loaded only for an addon subscription,
 # and unloaded with its last observer.
@@ -198,6 +216,7 @@ if(NOT WIN32)
     # internal references locally so the global (dispatcher) symbols
     # can't interpose
     target_link_options(aji_trt PRIVATE -Wl,-Bsymbolic)
+    target_link_options(aji_cuda PRIVATE -Wl,-Bsymbolic)
 endif()
 
 # aji_trtrtx: the same backend sources built against TensorRT for RTX
@@ -274,7 +293,7 @@ endif()  # AJI_CUDA
 add_executable(aji_image src/aji_image_cli.cpp $<$<BOOL:${WIN32}>:src/utf8-argv.manifest>)
 target_link_libraries(aji_image PRIVATE aji)
 if(TARGET aji_trt)
-    add_dependencies(aji_image aji_trt)
+    add_dependencies(aji_image aji_trt aji_cuda)
 endif()
 if(WIN32)
     add_dependencies(aji_image aji_dml)
@@ -288,8 +307,10 @@ if(AJI_CUDA)
 # carry non-ASCII paths intact; benchmark.ps1 runs this from the installed
 # package, which may live under a non-ASCII path.
 add_executable(aji_harness src/harness.c $<$<BOOL:${WIN32}>:src/utf8-argv.manifest>)
-target_link_libraries(aji_harness PRIVATE aji CUDA::cudart)
-add_dependencies(aji_harness aji_trt)
+# Static cudart on Linux: it runs where the TensorRT pack (and its libcudart.so) is not installed
+target_link_libraries(aji_harness PRIVATE aji
+    $<IF:$<PLATFORM_ID:Windows>,CUDA::cudart,CUDA::cudart_static>)
+add_dependencies(aji_harness aji_trt aji_cuda)
 if(TARGET aji_trtrtx)
     add_dependencies(aji_harness aji_trtrtx)
 endif()
@@ -316,7 +337,7 @@ if(WIN32)
         target_link_options(aji_encode PRIVATE /DELAYLOAD:nvcuda.dll
             /DELAYLOAD:cudart64_${CUDAToolkit_VERSION_MAJOR}.dll)
         target_link_libraries(aji_encode PRIVATE delayimp)
-        add_dependencies(aji_encode aji_trt)
+        add_dependencies(aji_encode aji_trt aji_cuda)
         set_target_properties(aji_encode PROPERTIES
             BUILD_RPATH "${AJI_TRT_LIB};$<TARGET_FILE_DIR:aji>")
     else()
@@ -331,14 +352,15 @@ else()
     if(FFMPEG_FOUND)
         find_package(Threads REQUIRED)    # --preview-session's stdin reader
         add_executable(aji_encode src/encode.c)
-        # CUDA is loaded when first used (encode_cuda_dl.h), as /DELAYLOAD does on Windows: the
-        # binary starts without the NVIDIA driver (--backend vulkan on AMD / Intel)
-        target_compile_definitions(aji_encode PRIVATE AJI_ENCODE_CUDA_DL=1
-            AJI_CUDART_SOVER="${CUDAToolkit_VERSION_MAJOR}")
+        # The driver is loaded when first used (encode_cuda_dl.h), as /DELAYLOAD does on Windows:
+        # the binary starts without the NVIDIA driver (--backend vulkan on AMD / Intel). cudart is
+        # static (it loads the driver itself), so no libcudart.so: aji_cuda runs without the
+        # TensorRT pack.
+        target_compile_definitions(aji_encode PRIVATE AJI_ENCODE_CUDA_DL=1)
         target_include_directories(aji_encode SYSTEM PRIVATE ${CUDAToolkit_INCLUDE_DIRS})
         target_link_libraries(aji_encode PRIVATE
-            aji ${CMAKE_DL_LIBS} PkgConfig::FFMPEG Threads::Threads)
-        add_dependencies(aji_encode aji_trt)
+            aji CUDA::cudart_static ${CMAKE_DL_LIBS} PkgConfig::FFMPEG Threads::Threads)
+        add_dependencies(aji_encode aji_trt aji_cuda)
         set_target_properties(aji_encode PROPERTIES
             BUILD_RPATH "${AJI_TRT_LIB};$<TARGET_FILE_DIR:aji>")
     else()
@@ -731,6 +753,8 @@ if(AJI_CUDA)
     set_tests_properties(aji_tile_pack_equivalence PROPERTIES LABELS gpu)
     add_test(NAME aji_image_single_tile_pages COMMAND aji_image_single_tile_test pages)
     set_tests_properties(aji_image_single_tile_pages PROPERTIES LABELS gpu SKIP_RETURN_CODE 77 ENVIRONMENT "AJI_NATIVE=on;AJI_IMG_TAIL_ROWS=64")
+    add_test(NAME aji_image_cold_esrgan_page COMMAND aji_image_single_tile_test cold-esrgan)
+    set_tests_properties(aji_image_cold_esrgan_page PROPERTIES LABELS gpu SKIP_RETURN_CODE 77 ENVIRONMENT "AJI_NATIVE=on;AJI_IMG_TAIL_ROWS=256")
     foreach(test IN ITEMS aji_pre_fusion_test aji_msb444_test aji_frame_diff_test aji_native_conv_test aji_native_gconv_test aji_native_tfm_test)
         add_test(NAME ${test} COMMAND ${test})
         set_tests_properties(${test} PROPERTIES LABELS gpu)

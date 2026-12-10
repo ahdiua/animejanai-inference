@@ -5,12 +5,16 @@
  * (3.3.x semantics: case-insensitive; "directml" -> DML, "ncnn" -> DML
  * with a warning (NCNN is retired; DirectML serves its audience),
  * "tensorrt-rtx" (also "tensorrt_rtx", "trt-rtx", "trtrtx") -> TensorRT
- * for RTX, "vulkan" (also "vk") -> aji_vk, anything else incl. absent/no
- * conf -> TensorRT). Loads the
- * sibling backend library (aji_trt / aji_trtrtx / aji_dml / aji_vk) from its own
- * directory and
- * forwards the whole C ABI. Keeps nvinfer/onnxruntime out of the
- * process until the chosen backend actually needs them.
+ * for RTX, "vulkan" (also "vk") -> aji_vk, "metal" (also "mtl") -> aji_metal
+ * (macOS; built outside this repo, no fallback when it's missing), anything
+ * else incl. "cuda" (also "cuda-native"), absent or no conf -> aji_trt: the
+ * CUDA native kernels first, TensorRT for the models they can't run;
+ * "TensorRT" is the legacy name for that). Loads the sibling backend library
+ * (aji_trt / aji_trtrtx / aji_cuda / aji_dml / aji_vk / aji_metal) from its
+ * own directory and forwards the whole C ABI. Keeps nvinfer/onnxruntime out
+ * of the process until the chosen backend actually needs them. When aji_trt
+ * can't be loaded (no TensorRT), a conf context loads aji_cuda instead: the
+ * same frames from the native kernels, and no TensorRT for the rest.
  */
 
 #include "aji.h"
@@ -23,6 +27,7 @@
 #include <cstdio>
 #include <cstring>
 #include <memory>
+#include <set>
 #include <string>
 
 #ifdef _WIN32
@@ -41,6 +46,7 @@ struct aji_backend {
     aji_ctx *(*create)(const aji_create_params *);
     int (*set_slot)(aji_ctx *, int);
     int (*configure)(aji_ctx *, int, int, double, int *, int *);
+    int (*configure_any)(aji_ctx *, int, int, double, int *, int *);  // optional
     int (*infer)(aji_ctx *, const aji_frame *, const aji_frame *, void *);
     uint64_t (*flush)(aji_ctx *, void *);
     int (*done)(aji_ctx *, uint64_t);
@@ -59,6 +65,10 @@ struct aji_backend {
     int (*frame_diff_marked)(aji_ctx *, const aji_frame *, const aji_frame *,
                              aji_frame_diff_result *, void *, uint64_t);
     uint64_t (*d3d11_mark)(aji_ctx *);
+    int (*d3d11_caps)(aji_ctx *);  // optional
+    aji_d3d11_image *(*d3d11_register)(aji_ctx *, void *, int);
+    void (*d3d11_unregister)(aji_ctx *, aji_d3d11_image *);
+    int (*infer_d3d11)(aji_ctx *, aji_d3d11_image *, aji_d3d11_image *, void *);
     int (*poll)(aji_ctx *);
     int (*infer_rife)(aji_ctx *, const aji_frame *, const aji_frame *,
                       double, const aji_frame *, void *);
@@ -109,7 +119,24 @@ struct aji_ctx {
     bool rtx = false;
     std::unique_ptr<saved_params> params;
     int slot = 1;
+    // aji_d3d11_register's images, so a backend change can release them
+    std::set<aji_d3d11_image *> images;
 };
+
+// The dispatcher's image handle: the backend's, or null once the backend that
+// registered it is gone (the caller must register again).
+struct aji_d3d11_image {
+    aji_d3d11_image *inner;
+};
+
+static void drop_images(aji_ctx *c)
+{
+    for (aji_d3d11_image *img : c->images) {
+        if (img->inner && c->be.d3d11_unregister)
+            c->be.d3d11_unregister(c->inner, img->inner);
+        img->inner = nullptr;
+    }
+}
 
 static void logf_to(aji_log_fn log, void *opaque, int level,
                     const char *fmt, ...)
@@ -171,6 +198,8 @@ static bool load_backend(const char *stem, aji_backend *be,
         *packs = loaded;
 #ifdef _WIN32
     std::string path = own_dir() + "\\" + stem + ".dll";
+#elif defined(__APPLE__)
+    std::string path = own_dir() + "/lib" + stem + ".dylib";
 #else
     std::string path = own_dir() + "/lib" + stem + ".so";
 #endif
@@ -222,6 +251,13 @@ static bool load_backend(const char *stem, aji_backend *be,
     // DirectML only; the forwarders below stand in for the rest
     *(void **)&be->frame_diff_marked = lib_sym(be->lib, "aji_frame_diff_marked");
     *(void **)&be->d3d11_mark = lib_sym(be->lib, "aji_d3d11_mark");
+    // odd sizes for packed RGB frames (optional)
+    *(void **)&be->configure_any = lib_sym(be->lib, "aji_configure_any");
+    // D3D11 images: every Windows backend that has them (optional)
+    *(void **)&be->d3d11_caps = lib_sym(be->lib, "aji_d3d11_caps");
+    *(void **)&be->d3d11_register = lib_sym(be->lib, "aji_d3d11_register");
+    *(void **)&be->d3d11_unregister = lib_sym(be->lib, "aji_d3d11_unregister");
+    *(void **)&be->infer_d3d11 = lib_sym(be->lib, "aji_infer_d3d11");
     SYM(temporal_radius, "aji_temporal_radius");
     SYM(ingest,       "aji_ingest");
     SYM(infer_seq,    "aji_infer_seq");
@@ -229,6 +265,34 @@ static bool load_backend(const char *stem, aji_backend *be,
     SYM(last_error,   "aji_last_error");
     SYM(destroy,      "aji_destroy");
 #undef SYM
+    return true;
+}
+
+/* TensorRT that can't be loaded (not installed, or no aji_trt): the CUDA
+ * native kernels without it (aji_cuda), for conf contexts (direct mode runs
+ * an engine). Not on a load that works and then fails to create: that is
+ * CUDA itself as likely, which aji_cuda needs too. Not for an addon's
+ * cached-only request, which must not switch backends. `err` is why the
+ * TensorRT backend `stem` didn't load; true with *be loaded on aji_cuda. */
+static bool load_cuda_instead(const aji_create_params *params, const char *backend,
+                              const char *stem, const std::string &err,
+                              aji_backend *be, std::string *packs)
+{
+    if (!params->conf_path || !params->conf_path[0] || params->async_build == 2)
+        return false;
+    std::string cuda_err;
+    aji_backend cuda_be = {};
+    if (!load_backend("aji_cuda", &cuda_be, &cuda_err, packs)) {
+        logf_to(params->log, params->log_opaque, 3,
+                "backend CUDA (aji_cuda): %s", cuda_err.c_str());
+        return false;
+    }
+    logf_to(params->log, params->log_opaque, 2, "backend %s (%s): %s", backend, stem,
+            err.c_str());
+    logf_to(params->log, params->log_opaque, 1,
+            "TensorRT isn't available; using the CUDA native kernels "
+            "alone (aji_cuda). Models they can't run will fail.");
+    *be = cuda_be;
     return true;
 }
 
@@ -254,6 +318,9 @@ extern "C" AJI_EXPORT aji_ctx *aji_create(const aji_create_params *params)
     for (char ch : backend)
         lower.push_back((char)tolower((unsigned char)ch));
 
+    // CUDA (also "cuda-native", and the legacy "TensorRT"): aji_trt, the
+    // native kernels first and TensorRT for the rest; aji_cuda below when
+    // TensorRT can't be loaded.
     const char *stem = "aji_trt";
     if (lower == "tensorrt-rtx" || lower == "tensorrt_rtx" ||
         lower == "trt-rtx" || lower == "trtrtx") {
@@ -262,6 +329,8 @@ extern "C" AJI_EXPORT aji_ctx *aji_create(const aji_create_params *params)
         stem = "aji_dml";
     } else if (lower == "vulkan" || lower == "vk") {
         stem = "aji_vk";
+    } else if (lower == "metal" || lower == "mtl") {
+        stem = "aji_metal";
     } else if (lower == "ncnn") {
         logf_to(params->log, params->log_opaque, 2,
                 "backend=NCNN is retired; using DirectML instead");
@@ -274,7 +343,14 @@ extern "C" AJI_EXPORT aji_ctx *aji_create(const aji_create_params *params)
     aji_ctx *inner = nullptr;
     std::string packs;
     const bool vk = !strcmp(stem, "aji_vk");
-    if (!load_backend(stem, &be, &err, &packs)) {
+    bool loaded = load_backend(stem, &be, &err, &packs);
+    if (!loaded && !strcmp(stem, "aji_trt") &&
+        load_cuda_instead(params, backend.c_str(), stem, err, &be, &packs)) {
+        stem = "aji_cuda";
+        backend = "CUDA";
+        loaded = true;
+    }
+    if (!loaded) {
         logf_to(params->log, params->log_opaque, rtx || vk ? 2 : 0,
                 "backend %s (%s): %s", backend.c_str(), stem, err.c_str());
     } else {
@@ -325,7 +401,8 @@ extern "C" AJI_EXPORT aji_ctx *aji_create(const aji_create_params *params)
         logf_to(params->log, params->log_opaque, 1,
                 "TensorRT-RTX failed to start; using TensorRT instead");
         be = {};
-        if (!load_backend("aji_trt", &be, &err)) {
+        if (!load_backend("aji_trt", &be, &err) &&
+            !load_cuda_instead(params, "TensorRT", "aji_trt", err, &be, &packs)) {
             logf_to(params->log, params->log_opaque, 0,
                     "backend TensorRT (aji_trt): %s", err.c_str());
             return nullptr;
@@ -378,6 +455,7 @@ static bool fall_back_to_trt(aji_ctx *c, const char *what)
     logf_to(p.log, p.log_opaque, 1,
             "TensorRT-RTX failed (%s: %s); using TensorRT instead", what,
             why.c_str());
+    drop_images(c);  // they belong to the backend going away
     c->be.destroy(&c->inner);
     lib_close(c->be.lib);
     c->be = be;
@@ -434,6 +512,20 @@ extern "C" AJI_EXPORT int aji_configure(aji_ctx *c, int w, int h, double fps,
     if (r == AJI_ERR_ENGINE && c->rtx) {
         fall_back_to_trt(c, "engine");
         r = c->be.configure(c->inner, w, h, fps, out_w, out_h);
+    }
+    return r;
+}
+
+extern "C" AJI_EXPORT int aji_configure_any(aji_ctx *c, int w, int h, double fps,
+                                            int *out_w, int *out_h)
+{
+    if (!c->be.configure_any)  // a backend without odd sizes: even sizes as usual
+        return aji_configure(c, w, h, fps, out_w, out_h);
+    int r = c->be.configure_any(c->inner, w, h, fps, out_w, out_h);
+    if (r == AJI_ERR_ENGINE && c->rtx) {  // as aji_configure
+        fall_back_to_trt(c, "engine");
+        r = c->be.configure_any ? c->be.configure_any(c->inner, w, h, fps, out_w, out_h)
+                                : c->be.configure(c->inner, w, h, fps, out_w, out_h);
     }
     return r;
 }
@@ -565,6 +657,46 @@ extern "C" AJI_EXPORT uint64_t aji_d3d11_mark(aji_ctx *c)
     return c->be.d3d11_mark(c->inner);
 }
 
+extern "C" AJI_EXPORT int aji_d3d11_caps(aji_ctx *c)
+{
+    if (!c || !c->be.d3d11_register)
+        return 0;
+    // a backend from before the query: only CUDA had the image calls
+    return c->be.d3d11_caps ? c->be.d3d11_caps(c->inner) : AJI_D3D11_IMAGES;
+}
+
+extern "C" AJI_EXPORT aji_d3d11_image *aji_d3d11_register(aji_ctx *c, void *texture,
+                                                          int access)
+{
+    if (!c || !c->be.d3d11_register)
+        return nullptr;
+    aji_d3d11_image *inner = c->be.d3d11_register(c->inner, texture, access);
+    if (!inner)
+        return nullptr;
+    auto *img = new aji_d3d11_image{inner};
+    c->images.insert(img);
+    return img;
+}
+
+extern "C" AJI_EXPORT void aji_d3d11_unregister(aji_ctx *c, aji_d3d11_image *img)
+{
+    if (!c || !img || !c->images.erase(img))
+        return;
+    if (img->inner && c->be.d3d11_unregister)
+        c->be.d3d11_unregister(c->inner, img->inner);
+    delete img;
+}
+
+extern "C" AJI_EXPORT int aji_infer_d3d11(aji_ctx *c, aji_d3d11_image *in,
+                                          aji_d3d11_image *out, void *cu_stream)
+{
+    if (!c || !c->be.infer_d3d11 || !in || !out)
+        return AJI_ERR;
+    if (!in->inner || !out->inner)
+        return AJI_ERR;  // registered on a backend this context has since left
+    return c->be.infer_d3d11(c->inner, in->inner, out->inner, cu_stream);
+}
+
 // A backend without marks (TensorRT) needs none: the plain call, with its
 // stream. Waiting for everything is always safe, so it also stands in for
 // a DirectML backend older than marks.
@@ -668,6 +800,10 @@ extern "C" AJI_EXPORT void aji_destroy(aji_ctx **c)
     if (!c || !*c)
         return;
     aji_ctx *ctx = *c;
+    drop_images(ctx);
+    for (aji_d3d11_image *img : ctx->images)
+        delete img;
+    ctx->images.clear();
     ctx->be.destroy(&ctx->inner);
     lib_close(ctx->be.lib);
     delete ctx;
@@ -691,6 +827,8 @@ extern "C" AJI_EXPORT int aji_stream_policy_version_for_config(const char *path)
         backend = conf.backend;
     }
     for (char &ch : backend) ch = (char)tolower((unsigned char)ch);
+    // TensorRT-RTX isn't qualified for the cached-only contract; CUDA is
+    // aji_trt, as TensorRT
     return backend == "tensorrt-rtx" || backend == "tensorrt_rtx" ||
            backend == "trt-rtx" || backend == "trtrtx" ? 0 : 1;
 }

@@ -9,7 +9,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 then merge validated changes into `main` for fork releases. Push branches and
 release tags explicitly to `origin` only.
 
-The current upstream baseline is v0.33.0 (`5d2aa64`). The pre-rebuild fork
+The current upstream baseline is v0.35.1 (`db68893`). The pre-rebuild fork
 history remains an ancestor through the original `merge -s ours`.
 
 ### Upstream sync checklist
@@ -25,7 +25,7 @@ history remains an ancestor through the original `merge -s ours`.
    memory with the previous fork build on the same GPU. Verify the prerelease
    packages and CI before merging `dev` into `main`.
 6. Tag the release merge with an annotated `v<upstream-version>-ahdiua` tag.
-   For this baseline use `v0.33.0-ahdiua`, then `v0.33.0-ahdiua.2`, `.3` and
+   For this baseline use `v0.35.1-ahdiua`, then `v0.35.1-ahdiua.2`, `.3` and
    so on for later fixes. Push each intended branch and tag by name.
 
 This fork adds an offline encoding and Ubuntu runtime workflow:
@@ -47,10 +47,17 @@ This fork adds an offline encoding and Ubuntu runtime workflow:
   for what NVENC holds (8K output from 4x models fits in 12 GB). The generator
   selects NVENC split encoding for Ada (2) and Blackwell (3).
 - `src/aji_trt.cpp` fixes: buffers sized for every step, deferred RIFE keeps
-  the pre-RIFE resize in the chain, RIFE factor 1 means no RIFE. CUDA graph
-  updates use the loaded backend's kernel symbol after a reload.
-- `src/native/gconv.cuh`: the row-phase kernel takes a writable copy of its
-  tile parameters so the shared kernel body compiles with CUDA 13.5.
+  the pre-RIFE resize in the chain, RIFE factor 1 means no RIFE. The file also
+  builds `aji_cuda` (`AJI_NO_TRT`), so TensorRT-only code stays inside
+  `#ifndef AJI_NO_TRT`. Frame-graph updates and the row-phase `gconv` build fix
+  are upstream's (#164, #172); the fork's earlier versions were dropped in the
+  v0.35.1 merge.
+- Upstream since v0.35.0: a source build also produces `libaji_cuda.so`, and
+  the dispatcher loads it for conf contexts when `libaji_trt.so` can't load
+  (logged; `native=off` is then ignored). The runtime package does not ship it.
+  Linux `aji_encode` / `aji_harness` link cudart statically; `libaji_trt.so`
+  still needs `libcudart.so.13`. Whole-frame video ESRGAN (2005/2006) runs its
+  tail in 256-row strips (`AJI_IMG_TAIL_ROWS`; `0` or empty disables it).
 - Models: one manifest, `scripts/runtime-models.tsv` (read through
   `scripts/model-assets.sh`), lists every packaged model with its SHA-256 and
   source; `deploy.sh` and the runtime packager both use it. Layout:
@@ -81,7 +88,8 @@ for changed scripts, and the fork tests: `sanity/test_generate_cmd.py`,
 `sanity/test_deploy.py`, `sanity/test_package_download.py`,
 `sanity/test_prune_prereleases.py`; with a GPU, `AJI_ENCODE_BIN=build/aji_encode`
 for `sanity/test_encode_decode.py` and `sanity/test_encode_mux.py`, and the CUDA configuration regression
-`sanity/trt_configure.c` (build instructions in its header). On WSL, put `/usr/lib/wsl/lib` first in `LD_LIBRARY_PATH`
+`sanity/trt_configure.c` (build instructions in its header), plus upstream's
+`sanity/frame_graph_reload.py` for context reloads. On WSL, put `/usr/lib/wsl/lib` first in `LD_LIBRARY_PATH`
 when a native `libcuda.so.1` is also installed. GPU or pixel-output changes
 need appropriate harness / parity or encoding checks; report when the GPU or
 the Windows/VapourSynth reference setup is unavailable. Keep local video
@@ -122,7 +130,9 @@ and pushes to `main` and `dev`: the script tests, then
 `ci.yml`'s `linux` job, which is skipped here because upstream's build image is
 private (the pull gets 403); keep that `if:` when merging upstream.
 The other inherited upstream workflows stay as they are: `ci.yml` only builds and
-tests, `build-linux.yml` (manual) builds upstream's library bundle, and
+tests (its `windows`, `vulkan` and `macos` jobs run here; `windows` also
+compiles `aji_cuda.dll`, so it builds the fork's `aji_trt.cpp` with MSVC),
+`build-linux.yml` (manual) builds upstream's library bundle, and
 `notify-downstream.yml` / `runtime-packs.yml` need upstream's
 `JANAI_BUMP_TOKEN` and do nothing useful here. Upstream's TensorRT pins do not
 change the local installation or the fork runtime workflow.
@@ -159,15 +169,44 @@ DirectML backend.
 ```
 vf_animejanai (mpv)  ──dlopen──►  aji.dll / libaji.so        (aji_dispatch.cpp — thin dispatcher)
                                         │ forwards over aji.h
-                  ┌─────────────────────┼─────────────────────┬──────────────────────┐
-            aji_trt.dll          aji_trtrtx.dll          aji_dml.dll          aji_vk.dll   (Windows only)
-          TensorRT + CUDA     TensorRT for RTX + CUDA   DirectML + D3D12   aji_dml + Vulkan kernels
+       ┌──────────────────┬─────────────┼──────────────┬──────────────────┐
+  aji_trt.dll       aji_trtrtx.dll    aji_cuda.dll    aji_dml.dll      aji_vk.dll   (Windows only)
+TensorRT + CUDA   TensorRT for RTX   CUDA native     DirectML + D3D12  aji_dml + Vulkan kernels
+                     + CUDA          kernels only
 ```
 
 `[global] backend=` picks the library: `DirectML` (or the retired `NCNN`) -> `aji_dml`,
 `TensorRT-RTX` (also `TensorRT_RTX`, `TRT-RTX`, `TRTRTX`; case-insensitive) -> `aji_trtrtx`,
 `Vulkan` (also `VK`) -> `aji_vk` (built with `AJI_VULKAN` only; in development, see "The Vulkan
-backend"), anything else -> `aji_trt`. The image ABI selects it with `AJI_IMG_TENSORRT_RTX`.
+backend"), anything else -> `aji_trt`. `CUDA` (also `CUDA-Native`) is the name for `aji_trt`'s
+behaviour, the CUDA native kernels first and TensorRT for the models they can't run; `TensorRT`
+(and an absent key) is its legacy name, and `native=off` still means TensorRT only. No
+`backend=` value selects `aji_cuda`: it is what loads when TensorRT can't (below). The image ABI
+selects the libraries directly: `AJI_IMG_TENSORRT_RTX`, and `AJI_IMG_CUDA` for `aji_cuda`;
+`AJI_IMG_TENSORRT` falls back to `aji_cuda` when `aji_trt` can't load, like video, and logs it.
+
+**`aji_cuda` is `aji_trt`'s sources compiled with `AJI_NO_TRT`**: the native CUDA kernels
+alone, without TensorRT (#128). It needs nothing but the NVIDIA driver (on Windows
+`cudart.lib` binds to the driver's `nvcudart_hybrid64.dll`; on Linux it links
+`CUDA::cudart_static`, and CI fails on a `NEEDED` cudart or nvinfer), so a TensorRT-free package
+is `aji.dll` + `aji_cuda.dll`. The `trt_engine_settings` `--maxShapes` clamp still applies
+(`parse_shape_wh` lives in `core/cuda_util`), so its frames match `aji_trt`'s native ones. Every
+model and RIFE must run on the native kernels (sm_80+; `aji_create` refuses older GPUs): one
+they can't run fails `aji_configure` with `AJI_ERR_ENGINE` and why (`<model>: the native
+kernels can't run this model (<why>), and this backend (aji_cuda) has no TensorRT`), and the
+image ABI's `aji_img_load` refuses it the same way. No engine is built or loaded, `native=off`
+/ `AJI_NATIVE=off` are ignored, direct mode (`engine_path`) is refused, `aji_poll` is always 0,
+and the stale-engine cleanup doesn't run (it would take `aji_trt`'s engines for stale). A
+conf with `native=off` gets a warning once per context (`native=off ignored: TensorRT isn't
+available (aji_cuda), ...`), since it can't do what it says there.
+`aji_stream_policy_version` is 0 (no engines to check). **When `aji_trt` can't be loaded**
+(no TensorRT: `nvinfer` missing, `aji_trt` itself missing, or a `trt` runtime pack that fails),
+the dispatcher loads `aji_cuda` instead for a conf context (not direct mode, not an addon's
+cached-only request): `TensorRT isn't available; using the CUDA native kernels alone
+(aji_cuda)` at level 1, after the load error at level 2. The same applies when `backend=TensorRT-RTX` fails to start and its
+TensorRT fallback can't load (`load_cuda_instead` in `aji_dispatch.cpp`); not to
+`fall_back_to_trt` (TensorRT-RTX already tried the native kernels on that model). A `aji_trt` that loads but whose `aji_create` fails doesn't fall back
+(that is CUDA itself as likely). There is no DirectML fallback: its frames differ.
 
 **`aji_trtrtx` is `aji_trt`'s sources compiled with `AJI_TRTRTX`** against the TensorRT for
 RTX SDK; every difference lives in `core/trt_engine` (plus a few `#ifdef`s for log wording and
@@ -242,11 +281,13 @@ visibility (an internal static "library", no ABI of its own):
 | File | What |
 |---|---|
 | `core/fileio` | UTF-8/long-path file helpers, `own_dir()` |
+| `core/cuda_util` | `CtxGuard`, `CudaPtr`, `gpu_memory_note`, `parse_shape_wh`: the CUDA helpers every CUDA backend uses, with no TensorRT header (so `aji_cuda` builds without one) |
 | `core/trt_engine` | engine cache naming, the `.onnxinfo` model records, stale-engine cleanup, trtexec build specs/subprocesses, `AsyncBuild`, engine loading; under `AJI_TRTRTX` the in-process builder and the runtime (JIT) cache |
 | `core/ort_dml` | ORT + DirectML loading (DirectML.dll before onnxruntime.dll) |
 | `core/tiling` | the image path's tile cover / reflect pad / overlap blend on the host (backend-agnostic; DirectML uses it, and the CUDA backends with `AJI_IMG_CPU_TILING=1`). The band is a ring of rows; blend and flush are split across a few threads with `parallel_for`, per element, so the result doesn't depend on the split. **Seams:** overlaps default to 128 px and blend only across a 16 px band at their centre (`DEFAULT_OVERLAP`, `BLEND_WIDTH`). MangaJaNai's ESRGAN models generate screentone whose phase drifts near a tile's edge; the former 32 px linear ramp mixed the drifted patterns into visible interference patches. Torture test: `bwgradient_autolevels.png` (flat gradient, so the model invents all halftones) against a single-tile run. Also `even_origins`, the layout for `AJI_IMG_LOAD_EVEN_TILES` |
 | `core/tiling_gpu` | the same tiling on the GPU for the CUDA backends (`upscale_gpu` in `aji_img_trt.cpp`): one upload, tile extract / blend / 8-bit flush kernels on the model's stream. **Bit-identical to `core/tiling`**: every multiply and add is `__fmul_rn`/`__fadd_rn` (never fused) in the host's order, with the host's fp16/bf16 rounding. Keep it that way, or the md5 gate below stops working |
 | `core/half` | fp16/bf16 conversions |
+| `core/env_switch` | on/off environment variables (`AJI_NATIVE`, `AJI_NO_GRAPH`): unset, empty or whitespace is unset; `0`/`off`/`no`/`false` in any case, whitespace trimmed, is off; anything else is on |
 
 Core functions take explicit paths/devices and return errors as strings; each front-end reports
 them through its own context. **A change to engine caching or builds goes in the core**, so both
@@ -281,12 +322,41 @@ a TensorRT engine (or the backend has none: DirectML). Apps size a native model'
 a first run instead of guessing, and keep their TensorRT guess for the rest. `aji_image --probe`
 prints it.
 
+### Packed RGB frames and D3D11 images (for window capture: ScreenJaNai)
+
+`AJI_FMT_BGRA8` / `AJI_FMT_RGBA8` are one packed 8-bit plane, full-range RGB fed to the model as
+`byte * (1.0f/255.0f)` and written back as `rint` clamped to 0..255 with alpha 255. They go through
+`aji_infer` only (not RIFE, temporal, resize or frame-diff calls), both sides packed, the byte
+orders free. `aji_configure_any` also takes odd sizes: the chain is configured at the even size
+one larger, the pre kernel repeats the last column/row and the post kernel crops; chains with a
+resize step refuse odd sizes. `aji_configure` still refuses odd sizes, because YUV callers (mpv)
+rely on that refusal to pass odd-sized video through.
+
+`aji_d3d11_register` / `aji_infer_d3d11` take BGRA8/RGBA8 `ID3D11Texture2D`s on every Windows
+backend, with one ordering contract (D3D11 work before the call is read, D3D11 work after it sees
+the output). `aji_d3d11_caps` says whether textures must be shared:
+- **CUDA** (`aji_trt`, `aji_trtrtx`): plain textures, registered with
+  `cudaGraphicsD3D11RegisterResource`; per frame map on the stream, copy into internal linear
+  buffers, run (a CUDA graph keyed by those buffers and the formats), copy out, unmap.
+- **DirectML / Vulkan** (`aji_dml.cpp`): `SHARED | SHARED_NTHANDLE` textures, opened on the D3D12
+  device at register; `aji_infer_d3d11` is `aji_infer` on them (`cs_pre_packed8` /
+  `cs_post_packed8` in `dml_shaders.h`), then signals `out_fence` on the queue and makes the
+  caller's immediate context wait on it (`ID3D11DeviceContext4::Wait`), so no CPU wait is needed.
+  `AJI_D3D11_OUT_WAIT=cpu` waits on the CPU instead (for bisecting a driver).
+- The dispatcher wraps images and releases them when a context falls back from TensorRT-RTX to
+  TensorRT, so callers register again after every configure.
+
+Measured with ScreenJaNai at 720p (2x V3.1 Performance): RTX 5090 TensorRT 0.9 ms, Vulkan
+1.6-1.7, DirectML 2.0-2.2, the last two within 2 levels of TensorRT's output (58.6-58.9 dB);
+Intel UHD 770 DirectML ~260 ms (not real time).
+
 ### Native kernels (`src/native`, on by default; `[global] native=off` disables)
 
 `aji_trt` and `aji_trtrtx` run every model the native path recognises on hand-written CUDA
 kernels instead of TensorRT, on both the video and the image path (sm_80+; older GPUs and other
 models use TensorRT, with the reason logged). Video: `native=off` (or `no`) in `[global]` turns it
-off; any other value, or no key, is on. Image path: `AJI_NATIVE=off` (or `0`, `no`, `false`).
+off; any other value, or no key, is on. Image path: `AJI_NATIVE=off` (or `0`, `no`, `false`; any
+case, surrounding whitespace ignored, `core/env_switch`).
 
 | Models | Video path (`aji_trt.cpp`) | Image path (`aji_img_trt.cpp`) |
 |---|---|---|
@@ -300,8 +370,10 @@ is parsed (`native/onnx_graph`, no onnx dependency) and lowered (`native/lower`)
 is instantiated for the chain's size (`native/executor`, `FrameNet::lowered`). A model the
 lowering refuses goes to the image builders on the whole frame (`FrameNet::image`,
 `native/framenet.h`). They size their buffers for their largest input (per input pixel: HAT-L /
-DAT-2 ~10 KB, ESRGAN 4x ~6.5 KB, ESRGAN 2x ~1.6 KB, FDAT_M 2x ~1.4 KB), so the model is first built at a 128x128
-probe for its size rule and per-pixel buffers, and the frame is refused (TensorRT) when weights
+DAT-2 ~10 KB, ESRGAN 4x ~1.3 KB with its default 256-row tail split or ~6.5 KB unsplit, ESRGAN 2x
+~0.6–1.6 KB, FDAT_M 2x ~1.4 KB; `AJI_IMG_TAIL_ROWS=n` overrides the strip height for both the image
+path and `FrameNet::image`, `0` disables splitting), so the model is first built at a 128x128
+probe (with a proportional strip when splitting) for its size rule and per-pixel buffers, and the frame is refused (TensorRT) when weights
 plus buffers scaled to it exceed the free memory less 1 GiB + 10% of the device; otherwise it is
 built at the frame size, reflect-padded at the right and bottom to the model's size rule (HAT: 16,
 as its own graph pads) and cropped back. Whole frames rather than tiles: no seams and no overlap
@@ -407,6 +479,14 @@ on an RTX 5090 it runs SPANF3 Performance 1080p→4K in ~2.0 ms vs ~3.6 ms on Te
 58.6 dB vs ORT fp16 (`experimental/native-span/README.md` has the numbers and the NeoRTX
 comparison). HD SPANF3 uses its tuned row order, gate/projection fusion and packed FP8 tile choices
 on SM 89 and SM 120, measured on the L4 and RTX 5090.
+
+### The Metal backend (`aji_metal`, outside this repo)
+
+Native kernels on Metal for macOS and iPadOS, built in a separate repo against this one. Here
+there is only its name: `backend=Metal` (alias `MTL`) and `AJI_IMG_METAL` load
+`libaji_metal.dylib` from the dispatcher's directory, with no fallback when it is missing.
+libaji's core builds on macOS with `-DAJI_CUDA=OFF` (the `macos` CI job runs `ctest -L cpu`).
+Plan: animejan.ai-site `plans/metal-backend/plan.md`.
 
 ### The Vulkan backend (`aji_vk`, in development)
 
@@ -623,7 +703,7 @@ CMake only (`cmake_minimum_required(VERSION 3.24)`, C11 / C++17, `LANGUAGES C CX
 enabled by `AJI_CUDA`). There is no Cargo, meson, vcpkg, or conan manifest anywhere. The single
 `find_package` is `CUDAToolkit REQUIRED`, under `AJI_CUDA`.
 
-**`AJI_CUDA` (default ON)** builds the CUDA backends (`aji_trt`, `aji_trtrtx`), the native CUDA
+**`AJI_CUDA` (default ON)** builds the CUDA backends (`aji_trt`, `aji_trtrtx`, `aji_cuda`), the native CUDA
 kernels, `aji_harness`, `aji_encode` and the CUDA tests. **`AJI_CUDA=OFF`** builds what needs no
 CUDA toolkit: the dispatcher, `aji_dml` (Windows), `aji_image`, `aji_harness_dml`,
 `aji_native_host` (the native path's host half) and the CPU tests. It's for the Vulkan
@@ -679,16 +759,17 @@ Linux: `<root>/lib`). The import-library names carry the SDK's major/minor on Wi
 | `aji` | SHARED | `${CMAKE_DL_LIBS}` | the dispatcher; `CXX_VISIBILITY_PRESET hidden`, PIC on |
 | `aji_trt_common` | OBJECT | — | conf, ONNX shape, fileio, tiling, `kernels.cu`: the TensorRT-independent sources, compiled once for both TensorRT backends |
 | `aji_trt` | SHARED | `${AJI_NVINFER}`, `CUDA::cuda_driver`, `CUDA::cudart` | + `aji_trt_common`; non-Windows adds `-Wl,-Bsymbolic` |
+| `aji_cuda` | SHARED | `CUDA::cuda_driver`, `CUDA::cudart` (Windows) / `CUDA::cudart_static` (Linux); no TensorRT | `aji_trt`'s sources + `AJI_NO_TRT`, + `aji_trt_common`; the native kernels alone; non-Windows adds `-Wl,-Bsymbolic` |
 | `aji_trtrtx` | SHARED | `tensorrt_rtx_<M>_<m>`, `tensorrt_onnxparser_rtx_<M>_<m>`, CUDA | `aji_trt`'s sources + `AJI_TRTRTX`, + `aji_trt_common`; **only with `AJI_TRTRTX_ROOT`** |
 | `aji_dml` | SHARED | `d3d12 d3d11 dxgi d3dcompiler` | **WIN32 only**; ORT/DirectML loaded at runtime, not import-linked |
-| `aji_harness` | EXE | `aji`, `CUDA::cudart` | depends on `aji_trt` (and `aji_trtrtx`); prints wall-clock create/configure/first-frame `timing:` lines; `--async-build` = the player's build mode (poll + reconfigure) |
+| `aji_harness` | EXE | `aji`, `CUDA::cudart` (Windows) / `CUDA::cudart_static` (Linux) | depends on `aji_trt` (and `aji_trtrtx`); prints wall-clock create/configure/first-frame `timing:` lines; `--async-build` = the player's build mode (poll + reconfigure) |
 | `aji_harness_dml` | EXE | `aji`, `d3d11` | **WIN32 only** |
 | `aji_encode` | EXE | `aji`, CUDA, ffmpeg libs | **conditional** — see below |
 | `aji_kernel_test` | EXE | `CUDA::cudart` | kernel unit tests |
 | `aji_image` | EXE | `aji` | image-ABI CLI (PNM in/out); the reference consumer of `aji_image.h` |
 | `aji_tiling_test` | EXE | — | CPU-only checks of `core/tiling` and the fp16/bf16 conversions |
 | `aji_held_test` | EXE | — | CPU-only checks of `core/held`, the held-frame reuse rule, and its C ABI (`aji_held_*`) over a stub context |
-| `aji_native` | OBJECT | `CUDA::cudart` | `src/native`: kernels, ONNX lowering, executor; linked into `aji_trt` and `aji_trtrtx` |
+| `aji_native` | OBJECT | `CUDA::cudart` | `src/native`: kernels, ONNX lowering, executor; linked into `aji_trt`, `aji_trtrtx` and `aji_cuda` |
 | `aji_native_host` | OBJECT | — | the host-only sources of `src/native` (ONNX reader, lowering, `layout`, packing; `AJI_NATIVE_HOST_SOURCES`, also compiled into `aji_native`), built with or without CUDA |
 | `aji_native_pack_test` | EXE | — | CPU-only check of the native weight packing and fp16 conversion |
 | `aji_native_lower_test` | EXE | — | CPU-only check of the ONNX reader and lowering on in-memory graphs |
@@ -732,8 +813,8 @@ matrices, so cm16), readback for the encoder, 4:2:0 only, held-frame copies thro
 `fill_aji_frame` and written back by `vk_sync` after every libaji call. SPANF3 1080p to 4K ffv1:
 55 fps on the 5090, within 1 level of `--backend directml` with the same backend=Vulkan conf, the
 same 23 of 191 frames reused. On Linux `aji_encode` loads CUDA when first used
-(`encode_cuda_dl.h`: dlopen of libcuda.so.1 and libcudart.so.<major>, each call a macro onto the
-dlsym table, so a missed one fails to link), as `/DELAYLOAD` does on Windows: it starts without the
+(`encode_cuda_dl.h`: dlopen of libcuda.so.1, each driver call a macro onto the dlsym table, so a
+missed one fails to link; cudart is static and loads the driver itself), as `/DELAYLOAD` does on Windows: it starts without the
 NVIDIA driver. CI checks it has no NEEDED CUDA library and runs it on the driverless runner.
 
 ### The CUDA-architecture trap
@@ -786,7 +867,8 @@ In the upstream release process, all are attached to the **same release tag**, b
 and extracts them flat into `animejanai/inference/`. It does not take the TensorRT-RTX asset
 for now (mpv's background builds start each play with a short warm-up passthrough on
 TensorRT-RTX); VideoJaNai, MangaJaNaiConverterGui and yosh are the intended takers. Without
-`aji_trtrtx.dll`, `backend=TensorRT-RTX` falls back to TensorRT.
+`aji_trtrtx.dll`, `backend=TensorRT-RTX` falls back to TensorRT. Both engine assets carry
+`aji_cuda` (`aji_cuda.dll` / `libaji_cuda.so`), which needs no TensorRT runtime at all.
 
 Once all four assets are on the tag, `gh workflow run notify-downstream.yml -f tag=<tag>` asks
 MangaJaNaiCLI, VideoJaNai, MangaJaNaiGUI and mpv-AnimeJaNai to open PRs that pin it (their
@@ -855,7 +937,7 @@ error):
   Without the file, everything loads from libaji's own folder as before.
 
 Tests: `aji_runtime_packs_test` (parser, CPU-only). Hosts' own executables (`aji_harness`,
-`aji_encode`) still import cudart themselves.
+`aji_encode`) link cudart themselves: on Linux statically, so they run without the `trt` pack.
 
 ## The ABI contract
 
