@@ -85,8 +85,9 @@ TensorRT Builder Resource。宿主机需要兼容的 NVIDIA 驱动。交互式�
 
 ### 1. 选择并下载包
 
-每次 Runtime Action 成功运行后，两个压缩包会一起发布到本仓库的
-[Releases](../../releases) 页面。`dev` 构建是预发布版，正式版使用 `v<上游版本>-ahdiua` 标签。
+推送 `v*` 版本标签时，GitHub Actions 会自动测试并构建两个架构的正式包，发布到
+[Releases](../../releases)。本仓库正式版标签沿用 `v<上游版本>-ahdiua`。
+普通分支推送和 PR 不自动运行工作流，按需检查可在 Actions 页面手动触发。
 
 | 文件名中的架构 | 适用 GPU |
 |---|---|

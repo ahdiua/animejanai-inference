@@ -5,28 +5,16 @@ name: CI
 # (`ctest -L gpu`, the harnesses, sanity/*.py) are built but not run. Publishes nothing: the
 # Linux release is build-linux.yml, the Windows release is built by hand (docs/BUILD-WINDOWS.md).
 # Dispatch it on a branch to get Windows test binaries (the aji-windows-test artifact).
+# In this fork only the runtime release runs automatically on version tags.
 on:
-  pull_request:
-    paths: &build-inputs
-      - 'src/**'
-      - 'include/**'
-      - 'sanity/**'
-      - 'tools/**'
-      - 'ci/**'
-      - 'CMakeLists.txt'
-      - '.github/actions/**'
-      - '.github/workflows/ci.yml'
-  push:
-    branches: [main]
-    paths: *build-inputs
-  workflow_dispatch:
+  workflow_dispatch: {}
 
 permissions:
   contents: read
 
 concurrency:
   group: ci-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  cancel-in-progress: false
 
 jobs:
   windows:

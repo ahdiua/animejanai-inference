@@ -61,7 +61,9 @@ It builds the two archives in parallel, verifies their checksums and compares
 their dependency records before creating a release. A `v*` tag push publishes a
 stable release. A manual run always creates a prerelease, even when launched
 from a tag. Manual tags must be new. Leaving the field blank generates
-`runtime-r<run>.<attempt>-<short-sha>`. Branch pushes run CI only.
+`runtime-r<run>.<attempt>-<short-sha>`. Branch pushes and pull requests do not schedule
+Actions in this fork. Run `Fork Linux CI`, `CI` or `Prune old prereleases` manually
+from the Actions tab when needed.
 
 Cleanup keeps the newest automatically named runtime prerelease. It only
 removes older published prereleases with both the generated tag format and the

@@ -4,27 +4,9 @@ name: Fork Linux CI
 # dependencies, and runs the CPU and script tests. It stands in for ci.yml's linux
 # job, whose build image only upstream can pull. Hosted runners have no GPU, so the
 # GPU tests are built but not run. Publishes nothing.
+# In this fork only the runtime release runs automatically on version tags.
 on:
-  pull_request:
-    paths: &build-inputs
-      - 'src/**'
-      - 'include/**'
-      - 'sanity/**'
-      - 'tools/**'
-      - 'cmake/**'
-      - 'scripts/**'
-      - 'packaging/ubuntu24/**'
-      - 'CMakeLists.txt'
-      - 'deploy.sh'
-      - 'generate_cmd.sh'
-      - '.github/workflows/fork-linux-ci.yml'
-      - '.github/actions/test-fork/**'
-      - '.github/workflows/package-ubuntu24-runtime.yml'
-      - '.github/workflows/prune-prereleases.yml'
-  push:
-    branches: [main, dev]
-    paths: *build-inputs
-  workflow_dispatch:
+  workflow_dispatch: {}
 
 permissions:
   contents: read

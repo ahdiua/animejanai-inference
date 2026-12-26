@@ -12,7 +12,7 @@ name: Build Linux (aji)
 # libav it never loads.
 #
 # The dependency pins (TensorRT, FFmpeg) and the build itself live in
-# .github/actions/linux-build, which ci.yml runs on every PR and push to main.
+# .github/actions/linux-build, shared with the manual ci.yml workflow.
 on:
   workflow_dispatch:
     inputs:

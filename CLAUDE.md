@@ -116,18 +116,18 @@ that merge, and push only the intended branches and tag to `origin`.
 Automatic runtime retention applies only to `runtime-r<run>.<attempt>-<sha>`
 prereleases with the corresponding Ubuntu runtime title. Cleanup keeps the
 newest one and removes older matching releases, assets and tags. Stable releases,
-custom tags and drafts are excluded. `Prune old prereleases` can also be
-run manually, and runs when its workflow or script changes on `main` to apply
-the retention policy to existing releases. Publishing and cleanup share a
+custom tags and drafts are excluded. The standalone `Prune old prereleases`
+workflow runs only on manual dispatch. Publishing and cleanup share a
 concurrency group so they do not overlap. `scripts/prune-prereleases.py` defaults
 to a read-only preview; `--apply` performs deletions in `GITHUB_REPOSITORY` using
 `GH_TOKEN`. Release age is based on publication time, not commit time.
 
 `scripts/package-ubuntu24-runtime.sh` builds on Ubuntu 24.04;
 `scripts/package-ubuntu24-runtime-local.sh` wraps it in Docker/Podman elsewhere.
-`.github/workflows/fork-linux-ci.yml` is the fork's Linux check on pull requests
-and pushes to `main` and `dev`: the script tests, then
-`package-ubuntu24-runtime.sh --install-deps --check` (every target for sm89 and
+Only a `v*` tag push starts an automatic workflow in this fork. Keep branch
+pushes and pull requests free of automatic jobs when merging upstream.
+`.github/workflows/fork-linux-ci.yml` is available on demand. It runs the
+script tests and `package-ubuntu24-runtime.sh --install-deps --check` (every target for sm89 and
 `ctest -L cpu` on the packager's own dependencies; no package). It replaces
 `ci.yml`'s `linux` job, which is skipped here because upstream's build image is
 private (the pull gets 403); keep that `if:` when merging upstream.
@@ -158,7 +158,7 @@ ABI.
 - **[`docs/BUILD-WINDOWS.md`](docs/BUILD-WINDOWS.md)** — the Windows dependency setup and
   release build. **The Windows release is not built in CI**: `aji-windows-x64.zip` is built and
   uploaded by hand with the scripts in `ci/windows/`, against SDKs in an out-of-repo working area.
-  CI does build and test Windows on pull requests (see [CI](#ci)).
+  The manual CI workflow builds and tests Windows (see [CI](#ci)).
 - **[`docs/BUILD-LINUX.md`](docs/BUILD-LINUX.md)** — the Linux/WSL build, the Linux release
   workflow, and the parity harness.
 - **[`docs/AMD-TUNING-PROMPT.md`](docs/AMD-TUNING-PROMPT.md)** — setup and a Claude Code prompt
@@ -857,10 +857,8 @@ compile — the release list builds eight architectures.
 
 ## CI
 
-`.github/workflows/ci.yml` runs on pull requests, and on pushes to `main`, that touch `src/`,
-`include/`, `sanity/`, `tools/`, `ci/`, `CMakeLists.txt`, `.github/actions/` or `ci.yml` itself
-(doc-only changes build nothing). It publishes nothing. Dispatch it on a branch to get Windows
-test binaries.
+This fork runs `.github/workflows/ci.yml` only on manual dispatch. Select a
+branch to run the platform checks and produce Windows test binaries.
 
 | Job | Runner | Builds | Runs |
 |---|---|---|---|

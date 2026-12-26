@@ -1,12 +1,8 @@
 name: Prune old prereleases
 
+# In this fork only the runtime release runs automatically on version tags.
 on:
-  workflow_dispatch:
-  push:
-    branches: [main]
-    paths:
-      - '.github/workflows/prune-prereleases.yml'
-      - 'scripts/prune-prereleases.py'
+  workflow_dispatch: {}
 
 permissions:
   contents: write
