@@ -9,7 +9,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 then merge validated changes into `main` for fork releases. Push branches and
 release tags explicitly to `origin` only.
 
-The current upstream baseline is v0.35.1 (`db68893`). The pre-rebuild fork
+The current upstream baseline is `916b741`, after v0.35.1 (`db68893`). The pre-rebuild fork
 history remains an ancestor through the original `merge -s ours`.
 
 ### Upstream sync checklist
@@ -25,10 +25,11 @@ history remains an ancestor through the original `merge -s ours`.
    memory with the previous fork build on the same GPU. Verify the prerelease
    packages and CI before merging `dev` into `main`.
 6. Tag the release merge with an annotated `v<upstream-version>-ahdiua` tag.
-   For this baseline use `v0.35.1-ahdiua`, then `v0.35.1-ahdiua.2`, `.3` and
-   so on for later fixes. Push each intended branch and tag by name.
+   Use a numeric suffix for subsequent fixes on the same release baseline.
+   Push each intended branch and tag by name.
 
-This fork adds an offline encoding and Ubuntu runtime workflow:
+The Bash entry points launch Python 3.10+ tools. See [scripts/README.md](scripts/README.md)
+for module ownership, shared checks and test requirements.
 
 - `deploy.sh`: interactive dependency diagnosis, CUDA 13.x / TensorRT 11.x
   deployment, the build, and model downloads into `~/models` in the conf layout
@@ -37,10 +38,10 @@ This fork adds an offline encoding and Ubuntu runtime workflow:
   engines for deletion (only after confirmation).
 - `generate_cmd.sh`: every profile runs through a conf slot (`--conf --slot
   --model-dir --rife-model-dir --trtexec`), for a source install and the
-  runtime package alike. Custom RIFE (model, factor, order, threshold), custom
-  models and `native=off` go into a task conf (`run_encode.conf`, slot 9001)
-  beside the generated script. Serial queues for multiple videos; generation
-  does not execute the jobs.
+  runtime package alike. `build/aji_profile` probes each video and exports the
+  effective profile. Each batch has an independent `run_encode.<random>.conf`.
+  Custom models and RIFE overrides use slot 9001. Generation writes a serial
+  queue without executing the jobs.
 - `src/encode.c` additions over upstream: PROGRESS `eta=` / `eta_seconds`,
   `[engine-build]` start/finish log lines, a finite muxer interleave bound
   (sparse subtitles no longer buffer the encode), and CUDA frame pools sized
@@ -59,7 +60,7 @@ This fork adds an offline encoding and Ubuntu runtime workflow:
   still needs `libcudart.so.13`. Whole-frame video ESRGAN (2005/2006) runs its
   tail in 256-row strips (`AJI_IMG_TAIL_ROWS`; `0` or empty disables it).
 - Models: one manifest, `scripts/runtime-models.tsv` (read through
-  `scripts/model-assets.sh`), lists every packaged model with its SHA-256 and
+  `scripts/aji_tools/assets.py`), lists every packaged model with its SHA-256 and
   source; `deploy.sh` and the runtime packager both use it. Layout:
   `<model dir>/<conf model name>.onnx` and `<model dir>/rife/rife_v<ver>.onnx`.
   Slots in `packaging/ubuntu24/runtime/animejanai.conf`: AnimeJaNai Sharp
@@ -112,9 +113,10 @@ manual `release_tag` remains a prerelease. For a release,
 commit changes on `dev`, merge into `main`, create an annotated version tag on
 that merge, and push only the intended branches and tag to `origin`.
 
-After a successful prerelease upload, cleanup keeps the newest published
-prerelease and removes older prereleases, their assets, and their Git tags.
-Stable releases and drafts are excluded. `Prune old prereleases` can also be
+Automatic runtime retention applies only to `runtime-r<run>.<attempt>-<sha>`
+prereleases with the corresponding Ubuntu runtime title. Cleanup keeps the
+newest one and removes older matching releases, assets and tags. Stable releases,
+custom tags and drafts are excluded. `Prune old prereleases` can also be
 run manually, and runs when its workflow or script changes on `main` to apply
 the retention policy to existing releases. Publishing and cleanup share a
 concurrency group so they do not overlap. `scripts/prune-prereleases.py` defaults

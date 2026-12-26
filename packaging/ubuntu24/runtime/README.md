@@ -7,8 +7,10 @@ Build stack: CUDA `@CUDA_VERSION@`, TensorRT `@TRT_VERSION@`
 This is a self-contained **full TensorRT runtime**, not a Lean runtime. It
 includes `trtexec`, the ONNX parser, TensorRT plugin library and the
 `@GPU_ARCH@` builder resource so engines can be built on first use. CUDA
-Toolkit, TensorRT, FFmpeg and Python do not need to be installed separately.
-A compatible NVIDIA driver is still required on the host.
+Toolkit, TensorRT and FFmpeg are bundled. The host needs a compatible NVIDIA
+driver. The interactive wizard requires Python 3.10+ and uses only its standard
+library. On minimal Ubuntu images, install `python3` for the wizard. Running
+`./aji_encode` directly and replaying a generated shell script need no Python.
 
 ## Quick start
 
@@ -31,8 +33,19 @@ TensorRT gets one built on first use and cached in `onnx/`.
 Besides the Slots, the generator offers a custom model (another ONNX file in
 `onnx/`) and custom RIFE (model, 2x / 5/2x / 4x, order, scene threshold) on any
 upscale Slot or alone; those, and the TensorRT comparison option (`native=off`),
-are written to a task conf `run_encode.conf` beside `run_encode.sh`. It
-requests two-way HEVC/AV1 split-frame encoding on Ada/RTX 40 and three-way
+are applied to the selected settings. Each batch gets a private
+`run_encode.<random>.conf` beside `run_encode.sh`. Keep it until you finish
+running the batch. Generating another script leaves earlier snapshots intact.
+
+Use `./generate_cmd.sh "episode 1.mkv" "episode 2.mkv"` to supply paths directly.
+The wizard checks each input using the encoder's stream selection and the
+backend's chain selector. If an input cannot run, the wizard names it and
+leaves the previous script intact. For instance, a 60 fps input exceeds
+Slot 1003's 31 fps limit. Slot 1001 accepts 60 fps up to 1080p. Clip mode keeps
+the selected main video, all requested audio and subtitle tracks and associated
+font attachments.
+
+The wizard requests two-way HEVC/AV1 split-frame encoding on Ada/RTX 40 and three-way
 encoding on Blackwell/RTX 50, and adds `--pipeline-depth 2` for 4x models.
 
 ## Manual command
@@ -57,7 +70,10 @@ shared-library paths automatically; do not invoke the `.real` executables in
 that fall back to TensorRT are cached beside the models in `onnx/`, and libaji
 removes any other `*.engine` there.
 
-The default slot is `1003` (Performance). Held-frame reuse is on by default
+The launcher preserves explicitly supplied options. Slot precedence is
+`--slot`, then `AJI_SLOT`, then `1003` (Performance), including with a custom
+`--conf`. Direct `--engine` mode bypasses profile defaults.
+Held-frame reuse is on by default
 (`--no-reuse-held-frames` turns it off; RIFE Slots never reuse).
 
 Useful slots:
@@ -112,6 +128,7 @@ a package built for another `smXX` when targeting a different GPU generation.
 TensorRT engines are generated locally and should not be copied between
 different GPU/TensorRT environments.
 
-Run `sha256sum -c SHA256SUMS` to verify all extracted files.
+Run `sha256sum -c SHA256SUMS` to verify all extracted files. See
+`BUILD-DEPENDENCIES.txt` for actual package versions and the FFmpeg archive digest.
 
 Select APISR in `generate_cmd.sh` or pass `--slot 2005`.
