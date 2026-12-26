@@ -6,11 +6,14 @@
  * with a warning (NCNN is retired; DirectML serves its audience),
  * "tensorrt-rtx" (also "tensorrt_rtx", "trt-rtx", "trtrtx") -> TensorRT
  * for RTX, "vulkan" (also "vk") -> aji_vk, "metal" (also "mtl") -> aji_metal
- * (macOS; built outside this repo, no fallback when it's missing), anything
+ * (macOS; built outside this repo, no fallback when it's missing), "qnn"
+ * (also "npu", "htp") -> aji_qnn (the Hexagon NPU on Android; built outside
+ * this repo, aji_vk when it's missing, the device has no HTP or a model won't
+ * run on it), anything
  * else incl. "cuda" (also "cuda-native"), absent or no conf -> aji_trt: the
  * CUDA native kernels first, TensorRT for the models they can't run;
  * "TensorRT" is the legacy name for that). Loads the sibling backend library
- * (aji_trt / aji_trtrtx / aji_cuda / aji_dml / aji_vk / aji_metal) from its
+ * (aji_trt / aji_trtrtx / aji_cuda / aji_dml / aji_vk / aji_metal / aji_qnn) from its
  * own directory and forwards the whole C ABI. Keeps nvinfer/onnxruntime out
  * of the process until the chosen backend actually needs them. When aji_trt
  * can't be loaded (no TensorRT), a conf context loads aji_cuda instead: the
@@ -84,7 +87,7 @@ struct aji_backend {
 };
 
 /* aji_create_params with owned strings, to re-create a context on another
- * backend (the TensorRT-RTX -> TensorRT fallback). */
+ * backend (the TensorRT-RTX -> TensorRT and QNN -> Vulkan fallbacks). */
 struct saved_params {
     aji_create_params p;
     std::string conf_path, model_dir, trtexec, trtexec_env, rife_model_dir,
@@ -111,12 +114,21 @@ private:
     }
 };
 
+/* A backend a context moves to when its own can't build or run an engine. */
+struct fallback {
+    const char *from, *to, *to_stem;
+};
+static const fallback kRtxToTrt = {"TensorRT-RTX", "TensorRT", "aji_trt"};
+static const fallback kQnnToVk = {"QNN", "Vulkan", "aji_vk"};
+
 /* The dispatcher's aji_ctx wraps the backend's. */
 struct aji_ctx {
     aji_backend be;
     aji_ctx *inner;
-    // TensorRT-RTX contexts can fall back to TensorRT (once, then stay)
-    bool rtx = false;
+    // A conf context that can move to another backend when an engine won't
+    // build or run: TensorRT-RTX to TensorRT, QNN to Vulkan (once, then stay).
+    // Null for every other context.
+    const struct fallback *fb = nullptr;
     std::unique_ptr<saved_params> params;
     int slot = 1;
     // aji_d3d11_register's images, so a backend change can release them
@@ -331,6 +343,8 @@ extern "C" AJI_EXPORT aji_ctx *aji_create(const aji_create_params *params)
         stem = "aji_vk";
     } else if (lower == "metal" || lower == "mtl") {
         stem = "aji_metal";
+    } else if (lower == "qnn" || lower == "npu" || lower == "htp") {
+        stem = "aji_qnn";
     } else if (lower == "ncnn") {
         logf_to(params->log, params->log_opaque, 2,
                 "backend=NCNN is retired; using DirectML instead");
@@ -343,6 +357,7 @@ extern "C" AJI_EXPORT aji_ctx *aji_create(const aji_create_params *params)
     aji_ctx *inner = nullptr;
     std::string packs;
     const bool vk = !strcmp(stem, "aji_vk");
+    const bool qnn = !strcmp(stem, "aji_qnn");
     bool loaded = load_backend(stem, &be, &err, &packs);
     if (!loaded && !strcmp(stem, "aji_trt") &&
         load_cuda_instead(params, backend.c_str(), stem, err, &be, &packs)) {
@@ -351,7 +366,7 @@ extern "C" AJI_EXPORT aji_ctx *aji_create(const aji_create_params *params)
         loaded = true;
     }
     if (!loaded) {
-        logf_to(params->log, params->log_opaque, rtx || vk ? 2 : 0,
+        logf_to(params->log, params->log_opaque, rtx || vk || qnn ? 2 : 0,
                 "backend %s (%s): %s", backend.c_str(), stem, err.c_str());
     } else {
         if (!packs.empty())
@@ -392,9 +407,25 @@ extern "C" AJI_EXPORT aji_ctx *aji_create(const aji_create_params *params)
             lib_close(be.lib);
             return nullptr;
         }
-        return new aji_ctx{be, inner, false, nullptr, params->slot};
+        return new aji_ctx{be, inner, nullptr, nullptr, params->slot};
     }
 #endif
+    if (!inner && qnn) {
+        // aji_qnn missing, or no usable HTP on this device (its error is logged
+        // above): run on the GPU with aji_vk.
+        logf_to(params->log, params->log_opaque, 1, "QNN failed to start; using Vulkan instead");
+        be = {};
+        if (!load_backend("aji_vk", &be, &err)) {
+            logf_to(params->log, params->log_opaque, 0, "backend Vulkan (aji_vk): %s", err.c_str());
+            return nullptr;
+        }
+        inner = be.create(params);
+        if (!inner) {
+            lib_close(be.lib);
+            return nullptr;
+        }
+        return new aji_ctx{be, inner, nullptr, nullptr, params->slot};
+    }
     if (!inner && rtx) {
         // TensorRT-RTX missing or failing (its error is logged above):
         // keep playing on TensorRT
@@ -412,31 +443,34 @@ extern "C" AJI_EXPORT aji_ctx *aji_create(const aji_create_params *params)
             lib_close(be.lib);
             return nullptr;
         }
-        return new aji_ctx{be, inner, false, nullptr, params->slot};
+        return new aji_ctx{be, inner, nullptr, nullptr, params->slot};
     }
     if (!inner)
         return nullptr;
-    aji_ctx *c = new aji_ctx{be, inner, rtx, nullptr, params->slot};
+    aji_ctx *c = new aji_ctx{be, inner, nullptr, nullptr, params->slot};
     // conf mode only: a direct-mode engine is backend-specific anyway
-    if (rtx && params->conf_path)
+    // not for a streaming addon request (async_build 2): it never switches backends
+    if ((rtx || qnn) && params->conf_path && params->async_build != 2) {
+        c->fb = rtx ? &kRtxToTrt : &kQnnToVk;
         c->params = std::make_unique<saved_params>(*params);
-    else
-        c->rtx = false;
+    }
     return c;
 }
 
-/* TensorRT-RTX could not build or run an engine: replace the context with a
- * TensorRT one created from the same parameters and slot. The caller then
+/* The context's backend could not build or run an engine (TensorRT-RTX, or a
+ * model the HTP can't run on QNN): replace the context with one on the
+ * fallback backend, created from the same parameters and slot. The caller then
  * repeats the call that failed. Once only - the fallback is sticky. */
-static bool fall_back_to_trt(aji_ctx *c, const char *what)
+static bool fall_back(aji_ctx *c, const char *what)
 {
     const aji_create_params &p = c->params->p;
+    const fallback &fb = *c->fb;
     const std::string why = c->be.last_error(c->inner);
-    c->rtx = false;  // one attempt per context
+    c->fb = nullptr;  // one attempt per context
     aji_backend be = {};
     std::string err;
     aji_ctx *inner = nullptr;
-    if (load_backend("aji_trt", &be, &err)) {
+    if (load_backend(fb.to_stem, &be, &err)) {
         aji_create_params np = p;
         np.slot = c->slot;
         inner = be.create(&np);
@@ -447,14 +481,12 @@ static bool fall_back_to_trt(aji_ctx *c, const char *what)
     }
     if (!inner) {
         logf_to(p.log, p.log_opaque, 1,
-                "TensorRT-RTX failed (%s: %s) and TensorRT is unavailable "
-                "(%s); continuing on TensorRT-RTX", what, why.c_str(),
-                err.c_str());
+                "%s failed (%s: %s) and %s is unavailable (%s); continuing on %s",
+                fb.from, what, why.c_str(), fb.to, err.c_str(), fb.from);
         return false;
     }
-    logf_to(p.log, p.log_opaque, 1,
-            "TensorRT-RTX failed (%s: %s); using TensorRT instead", what,
-            why.c_str());
+    logf_to(p.log, p.log_opaque, 1, "%s failed (%s: %s); using %s instead",
+            fb.from, what, why.c_str(), fb.to);
     drop_images(c);  // they belong to the backend going away
     c->be.destroy(&c->inner);
     lib_close(c->be.lib);
@@ -489,7 +521,7 @@ extern "C" AJI_EXPORT aji_ctx *aji_create_vk(const aji_create_params *params, co
         return nullptr;
     }
     logf_to(params->log, params->log_opaque, 3, "backend: Vulkan frames (aji_vk)");
-    return new aji_ctx{be, inner, false, nullptr, params->slot};
+    return new aji_ctx{be, inner, nullptr, nullptr, params->slot};
 }
 
 extern "C" AJI_EXPORT int aji_set_slot(aji_ctx *c, int slot)
@@ -506,11 +538,11 @@ extern "C" AJI_EXPORT int aji_configure(aji_ctx *c, int w, int h, double fps,
     int r = c->be.configure(c->inner, w, h, fps, out_w, out_h);
     // An engine that won't build or load (blocking, or after a background
     // build: aji_trtrtx reports that once as an error instead of
-    // passthrough). Repeat the call either way: on TensorRT after the
-    // fallback, or - if TensorRT can't be loaded - on TensorRT-RTX again,
-    // which then degrades to passthrough like aji_trt (async mode).
-    if (r == AJI_ERR_ENGINE && c->rtx) {
-        fall_back_to_trt(c, "engine");
+    // passthrough; aji_qnn for a model the HTP can't run). Repeat the call
+    // either way: on the fallback backend, or - if it can't be loaded - on
+    // the same backend again, which then degrades as it does on its own.
+    if (r == AJI_ERR_ENGINE && c->fb) {
+        fall_back(c, "engine");
         r = c->be.configure(c->inner, w, h, fps, out_w, out_h);
     }
     return r;
@@ -522,8 +554,8 @@ extern "C" AJI_EXPORT int aji_configure_any(aji_ctx *c, int w, int h, double fps
     if (!c->be.configure_any)  // a backend without odd sizes: even sizes as usual
         return aji_configure(c, w, h, fps, out_w, out_h);
     int r = c->be.configure_any(c->inner, w, h, fps, out_w, out_h);
-    if (r == AJI_ERR_ENGINE && c->rtx) {  // as aji_configure
-        fall_back_to_trt(c, "engine");
+    if (r == AJI_ERR_ENGINE && c->fb) {  // as aji_configure
+        fall_back(c, "engine");
         r = c->be.configure_any ? c->be.configure_any(c->inner, w, h, fps, out_w, out_h)
                                 : c->be.configure(c->inner, w, h, fps, out_w, out_h);
     }

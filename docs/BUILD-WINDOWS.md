@@ -10,7 +10,7 @@ in [`ci/windows/`](../ci/windows/):
 | Script | Does |
 |---|---|
 | `ci\windows\build-aji-release.bat` | the release build of this checkout (all architectures, clean) |
-| `ci\windows\package-aji-release.ps1` | zips the nine engine artifacts into `aji-windows-x64.zip`, and `aji_trtrtx.dll` with the TensorRT-RTX runtime into `aji-trtrtx-windows-x64.zip` |
+| `ci\windows\package-aji-release.ps1` | zips the engine artifacts and both observers into `aji-windows-x64.zip`, and `aji_trtrtx.dll` with the TensorRT-RTX runtime into `aji-trtrtx-windows-x64.zip` |
 
 The SDKs they build against live **outside** the repo, in a working area. Linux build:
 [`BUILD-LINUX.md`](BUILD-LINUX.md). Engine overview: [`../CLAUDE.md`](../CLAUDE.md).
@@ -341,8 +341,8 @@ operable program or batch file.
 AJI-RELEASE-BUILD-OK
 ```
 
-**960 build edges, and all nine release artifacts plus `aji_msb444_test.exe`.** If the edge
-count is lower, a target was skipped — check the configure output for the
+**Check for the eleven default release artifacts plus `aji_msb444_test.exe`.** The exact edge
+count varies with enabled targets. Check the configure output for the
 `skipping aji_encode target` and `skipping aji_trtrtx target` messages. `AJI-RELEASE-BUILD-OK` on the last line is the success
 marker; a MSVC warning C4819 about code page 932 is expected noise on a Japanese ANSI code page.
 
@@ -369,6 +369,13 @@ before `project()` enables CUDA. An explicit `-DCMAKE_CUDA_ARCHITECTURES=...` or
 cached choice; changing the source default does not repair an old single-architecture
 cache. The release script therefore continues to pass the complete list explicitly.
 
+## Performance check
+
+Before packaging, run `bench/release_bench.py` with the last release as `--reference` and the
+release build as `--candidate` (see `bench/README.md`). Every native model, 640x480 and 1080p,
+time per frame and VRAM; it exits 1 on a regression. Then record the new numbers with
+`--write-baseline bench/baseline-rtx5090.json --label <tag>`, and add the table to `BENCHMARKS.md`.
+
 ## Packaging and release
 
 **Choosing the tag.** The tag is whatever value `AjiVersion` will hold in the package assembler
@@ -387,9 +394,14 @@ and prints each one's entry list and size:
 
 | Asset | Contents | Size |
 |---|---|---|
-| `aji-windows-x64.zip` | `aji.dll`, `aji_dml.dll`, `aji_trt.dll`, `aji_cuda.dll` (the native CUDA kernels without TensorRT), `aji_vk.dll`, `aji_encode.exe`, `aji_harness.exe`, `aji_harness_dml.exe`, `aji_kernel_test.exe` | ~30 MB (`aji_vk.dll` embeds its shaders) |
+| `aji-windows-x64.zip` | `aji.dll`, `aji_dml.dll`, `aji_trt.dll`, `aji_cuda.dll` (the native CUDA kernels without TensorRT), `aji_vk.dll`, `aji_analysis.dll`, `aji_analysis_trt.dll`, `aji_encode.exe`, `aji_harness.exe`, `aji_harness_dml.exe`, `aji_kernel_test.exe` | ~67.2 MiB with observers, ~55.8 MiB without |
 | `aji-trtrtx-backend-windows-x64.zip` | `aji_trtrtx.dll` alone, for apps whose TensorRT-RTX runtime comes from a shared `trtrtx-runtime` pack (`aji-runtime.json`, see `CLAUDE.md`) | ~0.2 MB |
 | `aji-trtrtx-windows-x64.zip` | `aji_trtrtx.dll` plus the TensorRT-RTX runtime from `-TrtRtxRoot` (default `%AJI_TRTRTX_ROOT%`, else `%AJI_WIN%\trtrtx171`): exactly one `tensorrt_rtx_*.dll` and one `tensorrt_onnxparser_rtx_*.dll`, or it throws; plus `TensorRT-RTX-NOTICE.txt` and `TensorRT-RTX-Acknowledgements.txt` (the SDK's `doc\Acknowledgements.txt`; throws if absent) | ~91 MB |
+
+With the default release CUDA targets (CUDA 13.4, MSVC 19.51), the two observers
+add 11.38 MiB to the ZIP. Installed, `aji_analysis.dll` takes 12.81 MiB and
+`aji_analysis_trt.dll` takes 1.99 MiB. Set `AJI_BUILD_ANALYSIS=OFF` to omit
+both. The ZIP excludes the IS-Net model, TensorRT runtime and engine cache.
 
 Output:
 
@@ -447,6 +459,30 @@ gh workflow run notify-downstream.yml -R the-database/animejanai-inference -f ta
 To test the zip in a package build before releasing it, point the assembler at it with
 `AJI_LOCAL_ZIP` instead of uploading.
 
+## Windows on ARM64 (Snapdragon X)
+
+`aji-windows-arm64.zip`: `aji.dll`, `aji_dml.dll`, `aji_vk.dll` and `aji_harness_dml.exe`, built
+with `AJI_CUDA=OFF` (no CUDA or TensorRT on ARM64). Like the x64 zip it bundles no ONNX Runtime
+or DirectML. CI builds it on `windows-11-arm` (the `windows-arm64` job, artifact
+`aji-windows-arm64`); the release asset is built by hand on an ARM64 PC:
+
+```powershell
+# an ARM64 developer shell: vcvarsarm64.bat (Hostarm64\arm64), CMake and Ninja on PATH
+.\tools\build-windows-arm64.ps1 -VulkanSdk C:\VulkanSDK\1.4.363.0
+.\ci\windows\package-aji-release-arm64.ps1 -Tag v0.xx.y
+```
+
+The first fetches the pinned ONNX Runtime / DirectML nupkgs into `build-deps\`, builds into
+`build-win-arm64\` and checks that the DLLs are ARM64; the second writes
+`%AJI_WIN%\dist\<tag>\aji-windows-arm64.zip`. Upload it to the same tag as the other assets.
+To run it, put the ARM64 `onnxruntime.dll` (`build-deps\ort\runtimes\win-arm64\native\`) and
+`DirectML.dll` (`build-deps\dml\bin\arm64-win\`) beside the DLLs.
+
+On Adreno drivers (X2-85, 2026-12) Vulkan can't import D3D12 memory, so `aji_vk` runs every model
+on DirectML; it ships because the dispatcher's QNN fallback loads it. 2x V3.1 Performance on the
+X2-85: DirectML 24 ms at 640x360, 95 ms at 1280x720; the Vulkan kernels alone (`plain` family)
+85 / 287 ms.
+
 ## Testing
 
 CI covers the build and CPU checks, not playback on a physical GPU; `ctest --test-dir <build> -L gpu`
@@ -463,7 +499,40 @@ resolution builds a TensorRT engine, which takes a few seconds to a minute.
 The optional analysis DLL and the upscaler can first load CUDA concurrently. Their
 process-scoped Windows mutex serializes the loader setup in the context-creation paths;
 it is not held during inference or analysis frames. An addon-enabled package needs
-`AJI_BUILD_ANALYSIS=ON` and matching rebuilt `aji_trt.dll` and `aji_analysis.dll`.
+`AJI_BUILD_ANALYSIS=ON` (the release script default) and matching builds of
+`aji_cuda.dll`, `aji_trt.dll`, `aji_analysis.dll` and `aji_analysis_trt.dll`.
+The native observer uses the [pinned IS-Net export](ADDON-API.md) on sm_80+ without a
+TensorRT pack. The companion handles masks on older GPUs, with `AJI_NATIVE=off`
+or when the host approves a different export.
+
+**Pre-release GPU checks.** Run the observer checks on Ampere (sm_80 and sm_86,
+including RTX 3090), Ada (sm_89, RTX 4090) and Blackwell (sm_120, RTX 5090).
+Use a fresh process and a writable test copy of the approved model. The first
+command checks color and mask output without loading TensorRT. The second
+needs the TensorRT runtime and either its builder or a matching cached engine.
+
+```bat
+python tools/test-analysis-native.py build-win-release isnetis.onnx
+python tools/test-analysis-native.py build-win-release isnetis.onnx --compare-trt clip.nv12 clip.p010
+```
+
+Use tightly packed 1920×1080 limited-range BT.709 SDR frames with foreground
+and background. For example, extract six frames each from two 1080p sources
+with `ffmpeg -i input.mkv -vf fps=1/10 -frames:v 6 -pix_fmt nv12 -f rawvideo clip.nv12`
+and repeat with `p010le` and `clip.p010` on a 10-bit source. Record the GPU,
+driver, median and p95 `gpu_ms` for 96×54 samples. Require identical BGRA,
+pooled mask IoU ≥ 0.98 at 0.5 and mean absolute error ≤ 0.005 on a 0–1 scale.
+Append `--reexport other.onnx` to check automatic TensorRT selection and
+parity for an equivalent export with different bytes.
+`tools/test-analysis-cache.py` selects TensorRT explicitly for cache tests.
+
+For native optimizations, compare with a separate baseline build on the same GPU.
+This check requires byte-identical BGRA and 16-bit masks at 96×54 and 320×180.
+On sm_120, set `AJI_NO_GRAPH=1` to test the observer without CUDA graph replay.
+
+```bat
+python tools/test-analysis-native.py build-win-release isnetis.onnx --compare-native build-baseline clip.nv12 clip.p010
+```
 
 From the configured Ninja build, run the two-DLL regression in a fresh process:
 

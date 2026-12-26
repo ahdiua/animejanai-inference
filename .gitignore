@@ -10,4 +10,5 @@ sanity/saxpy
 *.engine
 /MEMORY.md
 build-win-release/
+build-win-arm64/
 build-win-trt11*/
