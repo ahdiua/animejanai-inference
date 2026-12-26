@@ -19,6 +19,19 @@ and creates `dist/*.tar.zst` plus its SHA-256 file. A GPU and GPU passthrough
 are not required for packaging. In container mode, custom output/model paths
 should remain inside the repository mount.
 
+Both release architectures use [runtime-versions.sh](../../scripts/runtime-versions.sh).
+The installer requests exact CUDA compiler and runtime package versions and
+the CUDA 13 build of TensorRT. APT checks its signed package metadata. The
+installer also checks the NVIDIA keyring and FFmpeg archive SHA-256 before
+use. Without `--install-deps`, the same Ubuntu packages must already be present.
+Each archive records the installed versions in `BUILD-DEPENDENCIES.txt`.
+For sm89 and sm120, both CUDA architecture settings target the selected SM.
+The packager checks the ELF targets and the conversion and convolution kernel
+symbols with `cuobjdump`.
+
+The interactive wizard needs Python 3.10+ on the host and uses the bundled
+`build/aji_profile`. No Python packages are required to run it.
+
 By default, models already present below `onnx/` are reused. Missing models are
 downloaded. Override the source directory with `--models-dir`.
 
@@ -43,23 +56,22 @@ Only the selected TensorRT builder resource is included. Build one archive per
 target architecture rather than putting every multi-hundred-MB builder resource
 in a universal archive.
 
-The `Package Ubuntu 24.04 runtime` GitHub Actions workflow builds the `sm89`
-(Ada / RTX 40) and `sm120` (Blackwell / RTX 50) archives in parallel. After
-both packages pass checksum verification, every successful workflow run
-publishes them together as a GitHub release. It is started by hand or by a tag,
-not by branch pushes: manual runs publish prereleases;
-`v*` tag pushes publish stable releases. Workflow dispatches may supply a custom
-prerelease tag; otherwise the workflow generates a unique tag from the run
-number, attempt, and commit.
+The `Package Ubuntu 24.04 runtime` workflow runs the fork tests first.
+It builds the two archives in parallel, verifies their checksums and compares
+their dependency records before creating a release. A `v*` tag push publishes a
+stable release. A manual run always creates a prerelease, even when launched
+from a tag. Manual tags must be new. Leaving the field blank generates
+`runtime-r<run>.<attempt>-<short-sha>`. Branch pushes run CI only.
 
-After a prerelease publishes successfully, only the newest published prerelease
-is kept. Older prereleases, their attached archives, and their Git tags are
-deleted; stable releases and drafts are preserved. The `Prune old prereleases`
-workflow also supports manual cleanup and applies the policy when its workflow
-or script changes on `main`. Cleanup and publishing are serialized. For a local
-preview, set `GITHUB_REPOSITORY=ahdiua/animejanai-inference` and run
-`python3 scripts/prune-prereleases.py`; add `--apply` with `GH_TOKEN` configured
-to perform the deletions.
+Cleanup keeps the newest automatically named runtime prerelease. It only
+removes older published prereleases with both the generated tag format and the
+matching Ubuntu runtime title. Custom tags, drafts, stable releases and other
+components are excluded. Both cleanup paths run the offline retention tests
+before `--apply`. Publishing and cleanup share a concurrency group.
+
+Preview deletions locally with
+`GITHUB_REPOSITORY=ahdiua/animejanai-inference python3 scripts/prune-prereleases.py`.
+The destructive mode requires `--apply` and `GH_TOKEN` with repository write access.
 
 Models come from `scripts/runtime-models.tsv`, the manifest `deploy.sh
 --models` also installs from, and each staged file is checked against its

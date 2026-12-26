@@ -91,6 +91,13 @@ static int check_case(const char *root, int resize, int rife_factor)
                                .trtexec = "/bin/false", .slot = 1,
                                .rife_model_dir = root, .async_build = 1,
                                .log = log_error};
+    int num = 0, den = 0;
+    int requested = aji_rife_factor_for_config(&params, 64, 64, 24, &num, &den);
+    if (requested != (rife_factor > 1) || (requested && (num != rife_factor || den != 1))) {
+        fprintf(stderr, "incorrect RIFE query for %dx: %d (%d/%d)\n", rife_factor,
+                requested, num, den);
+        return 0;
+    }
     aji_ctx *ctx = aji_create(&params);
     if (!ctx) {
         fprintf(stderr, "aji_create failed\n");

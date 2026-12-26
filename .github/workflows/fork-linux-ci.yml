@@ -18,6 +18,9 @@ on:
       - 'deploy.sh'
       - 'generate_cmd.sh'
       - '.github/workflows/fork-linux-ci.yml'
+      - '.github/actions/test-fork/**'
+      - '.github/workflows/package-ubuntu24-runtime.yml'
+      - '.github/workflows/prune-prereleases.yml'
   push:
     branches: [main, dev]
     paths: *build-inputs
@@ -40,17 +43,7 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - name: Shell syntax
-        run: |
-          for script in deploy.sh generate_cmd.sh scripts/*.sh; do
-            bash -n "$script"
-          done
-      - name: Script tests
-        run: |
-          python3 sanity/test_generate_cmd.py
-          python3 sanity/test_deploy.py
-          python3 sanity/test_package_download.py
-          python3 sanity/test_prune_prereleases.py
+      - uses: ./.github/actions/test-fork
 
   build:
     if: github.repository == 'ahdiua/animejanai-inference'

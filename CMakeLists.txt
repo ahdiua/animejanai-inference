@@ -126,8 +126,10 @@ set_target_properties(aji_native_host PROPERTIES
 if(AJI_CUDA)
 add_library(aji_trt_common OBJECT src/aji_conf.cpp src/onnx_shape.cpp
     src/core/fileio.cpp src/core/runtime_packs.cpp src/core/tiling.cpp src/core/tiling_gpu.cu src/kernels.cu
+    src/core/cuda_util.cpp
     ${AJI_HALF_SOURCES})
 target_include_directories(aji_trt_common PRIVATE include)
+target_link_libraries(aji_trt_common PRIVATE CUDA::cudart)  # core/cuda_util
 set_target_properties(aji_trt_common PROPERTIES
     POSITION_INDEPENDENT_CODE ON
     CXX_VISIBILITY_PRESET hidden
@@ -135,7 +137,7 @@ set_target_properties(aji_trt_common PROPERTIES
 
 # Native tensor-core kernels and their ONNX lowering/executor (src/native), linked into both
 # TensorRT backends (used with [global] native=on) and the native tests.
-add_library(aji_native OBJECT src/native/span_project.cu src/native/span_fp8.cu src/native/conv.cu src/native/gconv.cu src/native/tfm.cu src/native/rife.cpp src/native/rife_kernels.cu src/native/esrgan.cpp src/native/tail.cpp src/native/fdat.cpp src/native/fdat_body.cpp src/native/fdat_kernels.cu src/native/tfdat.cpp src/native/tfdat_kernels.cu src/native/hat.cpp src/native/dat.cpp src/native/dat_kernels.cu src/native/sst.cpp src/native/sst_kernels.cu src/native/tfix.cpp src/native/tfix_kernels.cu src/native/img_kernels.cu
+add_library(aji_native OBJECT src/native/span_bulk.cu src/native/span_project.cu src/native/span_fp8.cu src/native/conv.cu src/native/gconv.cu src/native/tfm.cu src/native/rife.cpp src/native/rife_kernels.cu src/native/esrgan.cpp src/native/tail.cpp src/native/fdat.cpp src/native/fdat_body.cpp src/native/fdat_kernels.cu src/native/tfdat.cpp src/native/tfdat_kernels.cu src/native/hat.cpp src/native/dat.cpp src/native/dat_kernels.cu src/native/sst.cpp src/native/sst_kernels.cu src/native/tfix.cpp src/native/tfix_kernels.cu src/native/img_kernels.cu
     ${AJI_NATIVE_HOST_SOURCES} src/native/executor.cpp src/native/framenet.cpp)
 target_include_directories(aji_native PRIVATE src)
 target_link_libraries(aji_native PRIVATE CUDA::cudart)
@@ -150,6 +152,9 @@ set_target_properties(aji_native PROPERTIES
     POSITION_INDEPENDENT_CODE ON
     CXX_VISIBILITY_PRESET hidden
     CUDA_VISIBILITY_PRESET hidden)
+
+# Let the observer and focused tests pull only the native objects they use.
+add_library(aji_native_archive STATIC $<TARGET_OBJECTS:aji_native>)
 
 # aji_trt: TensorRT/CUDA backend (the former aji.dll).
 add_library(aji_trt SHARED src/aji_trt.cpp src/core/trt_engine.cpp
@@ -166,27 +171,43 @@ set_target_properties(aji_trt PROPERTIES
     CXX_VISIBILITY_PRESET hidden
     CUDA_VISIBILITY_PRESET hidden)
 
-# Optional observation module: neither aji nor aji_trt imports it. Its model
-# parser, allocations and kernels are loaded only for an addon subscription,
-# and unloaded with its last observer.
+# aji_cuda: aji_trt's sources without TensorRT (AJI_NO_TRT): the native
+# kernels alone, needing only the NVIDIA driver. The dispatcher loads it
+# where aji_trt can't load (no TensorRT); AJI_IMG_CUDA for images. On Windows
+# cudart.lib binds to the driver's own runtime; on Linux the runtime is
+# linked statically, so no libcudart.so (it ships only in the TensorRT packs).
+add_library(aji_cuda SHARED src/aji_trt.cpp src/aji_img_trt.cpp
+    $<TARGET_OBJECTS:aji_trt_common> $<TARGET_OBJECTS:aji_native>)
+target_compile_definitions(aji_cuda PRIVATE AJI_NO_TRT)
+target_include_directories(aji_cuda PUBLIC include PRIVATE src)
+target_link_libraries(aji_cuda PRIVATE CUDA::cuda_driver
+    $<IF:$<PLATFORM_ID:Windows>,CUDA::cudart,CUDA::cudart_static>)
+set_target_properties(aji_cuda PROPERTIES
+    POSITION_INDEPENDENT_CODE ON
+    CXX_VISIBILITY_PRESET hidden
+    CUDA_VISIBILITY_PRESET hidden)
+
+# The host loads aji_analysis separately from aji and aji_trt. Each observer
+# owns its GPU allocations. Only masks that need TensorRT load the companion DLL.
 option(AJI_BUILD_ANALYSIS "Build the optional Windows addon observation module" OFF)
 if(AJI_BUILD_ANALYSIS)
     if(NOT WIN32)
         message(FATAL_ERROR "AJI_BUILD_ANALYSIS currently supports Windows only")
     endif()
     string(REPLACE "nvinfer" "nvonnxparser" AJI_NVONNXPARSER "${AJI_NVINFER}")
-    # aji_analysis: what the player loads. It imports no CUDA or TensorRT
-    # library: it loads cudart/nvinfer/the ONNX parser (from the shared
-    # runtime packs when aji-runtime.json names them, like aji.dll does for
-    # aji_trt), then the observer aji_analysis_trt, and forwards to it.
-    add_library(aji_analysis SHARED src/aji_analysis_loader.cpp
+    # Only the native mask needs sm_80+. Keep the sampler on all CUDA targets.
+    target_sources(aji_native_archive PRIVATE src/native/isnet.cu)
+    target_include_directories(aji_native_archive PRIVATE include src)
+    set_target_properties(aji_native_archive PROPERTIES CUDA_ARCHITECTURES "${AJI_NATIVE_CUDA_ARCHITECTURES}")
+    set(analysis_sources src/aji_analysis.cpp src/analysis_kernels.cu src/kernels.cu
         src/core/fileio.cpp src/core/runtime_packs.cpp)
-    target_compile_definitions(aji_analysis PRIVATE ${AJI_PACK_DEFS}
+    add_library(aji_analysis SHARED src/aji_analysis_loader.cpp ${analysis_sources})
+    target_compile_definitions(aji_analysis PRIVATE AJI_NATIVE_ANALYSIS ${AJI_PACK_DEFS}
         AJI_PACK_NVONNXPARSER="${AJI_NVONNXPARSER}.dll")
-    target_include_directories(aji_analysis PUBLIC include)
-    set_target_properties(aji_analysis PROPERTIES CXX_VISIBILITY_PRESET hidden)
-    add_library(aji_analysis_trt SHARED src/aji_analysis.cpp src/analysis_kernels.cu src/kernels.cu
-        src/core/fileio.cpp src/core/runtime_packs.cpp)
+    target_include_directories(aji_analysis PUBLIC include PRIVATE src)
+    target_link_libraries(aji_analysis PRIVATE aji_native_archive CUDA::cuda_driver CUDA::cudart bcrypt)
+    set_target_properties(aji_analysis PROPERTIES CXX_VISIBILITY_PRESET hidden CUDA_VISIBILITY_PRESET hidden)
+    add_library(aji_analysis_trt SHARED ${analysis_sources})
     target_include_directories(aji_analysis_trt PUBLIC include PRIVATE ${AJI_TRT_INCLUDE})
     target_link_directories(aji_analysis_trt PRIVATE ${AJI_TRT_LIB})
     target_link_libraries(aji_analysis_trt PRIVATE ${AJI_NVINFER} ${AJI_NVONNXPARSER} CUDA::cuda_driver CUDA::cudart bcrypt)
@@ -198,6 +219,7 @@ if(NOT WIN32)
     # internal references locally so the global (dispatcher) symbols
     # can't interpose
     target_link_options(aji_trt PRIVATE -Wl,-Bsymbolic)
+    target_link_options(aji_cuda PRIVATE -Wl,-Bsymbolic)
 endif()
 
 # aji_trtrtx: the same backend sources built against TensorRT for RTX
@@ -274,7 +296,7 @@ endif()  # AJI_CUDA
 add_executable(aji_image src/aji_image_cli.cpp $<$<BOOL:${WIN32}>:src/utf8-argv.manifest>)
 target_link_libraries(aji_image PRIVATE aji)
 if(TARGET aji_trt)
-    add_dependencies(aji_image aji_trt)
+    add_dependencies(aji_image aji_trt aji_cuda)
 endif()
 if(WIN32)
     add_dependencies(aji_image aji_dml)
@@ -288,8 +310,10 @@ if(AJI_CUDA)
 # carry non-ASCII paths intact; benchmark.ps1 runs this from the installed
 # package, which may live under a non-ASCII path.
 add_executable(aji_harness src/harness.c $<$<BOOL:${WIN32}>:src/utf8-argv.manifest>)
-target_link_libraries(aji_harness PRIVATE aji CUDA::cudart)
-add_dependencies(aji_harness aji_trt)
+# Static cudart on Linux: it runs where the TensorRT pack (and its libcudart.so) is not installed
+target_link_libraries(aji_harness PRIVATE aji
+    $<IF:$<PLATFORM_ID:Windows>,CUDA::cudart,CUDA::cudart_static>)
+add_dependencies(aji_harness aji_trt aji_cuda)
 if(TARGET aji_trtrtx)
     add_dependencies(aji_harness aji_trtrtx)
 endif()
@@ -316,7 +340,7 @@ if(WIN32)
         target_link_options(aji_encode PRIVATE /DELAYLOAD:nvcuda.dll
             /DELAYLOAD:cudart64_${CUDAToolkit_VERSION_MAJOR}.dll)
         target_link_libraries(aji_encode PRIVATE delayimp)
-        add_dependencies(aji_encode aji_trt)
+        add_dependencies(aji_encode aji_trt aji_cuda)
         set_target_properties(aji_encode PROPERTIES
             BUILD_RPATH "${AJI_TRT_LIB};$<TARGET_FILE_DIR:aji>")
     else()
@@ -330,15 +354,20 @@ else()
     endif()
     if(FFMPEG_FOUND)
         find_package(Threads REQUIRED)    # --preview-session's stdin reader
+        # CPU-only configuration and stream inspection for generate_cmd.sh.
+        add_executable(aji_profile src/aji_profile.cpp src/aji_conf.cpp)
+        target_link_libraries(aji_profile PRIVATE PkgConfig::FFMPEG)
         add_executable(aji_encode src/encode.c)
-        # CUDA is loaded when first used (encode_cuda_dl.h), as /DELAYLOAD does on Windows: the
-        # binary starts without the NVIDIA driver (--backend vulkan on AMD / Intel)
-        target_compile_definitions(aji_encode PRIVATE AJI_ENCODE_CUDA_DL=1
-            AJI_CUDART_SOVER="${CUDAToolkit_VERSION_MAJOR}")
+        add_dependencies(aji_encode aji_profile)
+        # The driver is loaded when first used (encode_cuda_dl.h), as /DELAYLOAD does on Windows:
+        # the binary starts without the NVIDIA driver (--backend vulkan on AMD / Intel). cudart is
+        # static (it loads the driver itself), so no libcudart.so: aji_cuda runs without the
+        # TensorRT pack.
+        target_compile_definitions(aji_encode PRIVATE AJI_ENCODE_CUDA_DL=1)
         target_include_directories(aji_encode SYSTEM PRIVATE ${CUDAToolkit_INCLUDE_DIRS})
         target_link_libraries(aji_encode PRIVATE
-            aji ${CMAKE_DL_LIBS} PkgConfig::FFMPEG Threads::Threads)
-        add_dependencies(aji_encode aji_trt)
+            aji CUDA::cudart_static ${CMAKE_DL_LIBS} PkgConfig::FFMPEG Threads::Threads)
+        add_dependencies(aji_encode aji_trt aji_cuda)
         set_target_properties(aji_encode PROPERTIES
             BUILD_RPATH "${AJI_TRT_LIB};$<TARGET_FILE_DIR:aji>")
     else()
@@ -467,13 +496,12 @@ target_link_libraries(aji_native_esrgan_lifetime_test PRIVATE ${AJI_NVINFER} CUD
 set_target_properties(aji_native_esrgan_lifetime_test PROPERTIES BUILD_RPATH "${AJI_TRT_LIB}")
 # The test's HAT translation unit replays the CAB sums in fixed order. An archive supplies the
 # other native objects on demand, leaving the shipped HAT object and its atomic reductions alone.
-add_library(aji_native_test_archive STATIC $<TARGET_OBJECTS:aji_native>)
 add_executable(aji_native_hat_lifetime_test sanity/native_hat_lifetime_test.cpp sanity/hat_ordered_sums.cu
     src/native/hat.cpp src/aji_img_trt.cpp src/core/trt_engine.cpp $<TARGET_OBJECTS:aji_trt_common>)
 target_compile_definitions(aji_native_hat_lifetime_test PRIVATE AJI_TEST_ORDERED_HAT)
 target_include_directories(aji_native_hat_lifetime_test PRIVATE include src ${AJI_TRT_INCLUDE})
 target_link_directories(aji_native_hat_lifetime_test PRIVATE ${AJI_TRT_LIB})
-target_link_libraries(aji_native_hat_lifetime_test PRIVATE aji_native_test_archive ${AJI_NVINFER} CUDA::cuda_driver CUDA::cudart)
+target_link_libraries(aji_native_hat_lifetime_test PRIVATE aji_native_archive ${AJI_NVINFER} CUDA::cuda_driver CUDA::cudart)
 set_target_properties(aji_native_hat_lifetime_test PROPERTIES BUILD_RPATH "${AJI_TRT_LIB}" CUDA_ARCHITECTURES "${AJI_NATIVE_CUDA_ARCHITECTURES}")
 add_library(aji_test_ordered_tfm OBJECT src/native/tfm.cu)
 target_include_directories(aji_test_ordered_tfm PRIVATE src)
@@ -486,7 +514,7 @@ foreach(family IN ITEMS dat fdat)
         $<TARGET_OBJECTS:aji_trt_common> $<TARGET_OBJECTS:aji_test_ordered_tfm>)
     target_include_directories(${target} PRIVATE include src ${AJI_TRT_INCLUDE})
     target_link_directories(${target} PRIVATE ${AJI_TRT_LIB})
-    target_link_libraries(${target} PRIVATE aji_native_test_archive ${AJI_NVINFER} CUDA::cuda_driver CUDA::cudart)
+    target_link_libraries(${target} PRIVATE aji_native_archive ${AJI_NVINFER} CUDA::cuda_driver CUDA::cudart)
     set_target_properties(${target} PROPERTIES BUILD_RPATH "${AJI_TRT_LIB}")
 endforeach()
 add_executable(aji_image_single_tile_test sanity/image_single_tile_test.cpp sanity/image_tile_pack_test.cpp
@@ -495,7 +523,7 @@ add_executable(aji_image_single_tile_test sanity/image_single_tile_test.cpp sani
 target_compile_definitions(aji_image_single_tile_test PRIVATE AJI_TEST_SINGLE_TILE_OUTPUT AJI_TEST_ORDERED_HAT)
 target_include_directories(aji_image_single_tile_test PRIVATE include src ${AJI_TRT_INCLUDE})
 target_link_directories(aji_image_single_tile_test PRIVATE ${AJI_TRT_LIB})
-target_link_libraries(aji_image_single_tile_test PRIVATE aji_native_test_archive ${AJI_NVINFER} CUDA::cuda_driver CUDA::cudart)
+target_link_libraries(aji_image_single_tile_test PRIVATE aji_native_archive ${AJI_NVINFER} CUDA::cuda_driver CUDA::cudart)
 set_target_properties(aji_image_single_tile_test PROPERTIES BUILD_RPATH "${AJI_TRT_LIB}" CUDA_ARCHITECTURES "${AJI_NATIVE_CUDA_ARCHITECTURES}")
 add_executable(aji_msb444_test sanity/msb444.cu src/kernels.cu)
 target_include_directories(aji_msb444_test PRIVATE include src)
@@ -652,7 +680,8 @@ if(AJI_VULKAN)
         # DirectML DLLs; Vulkan is loaded at run time. Its image ABI is
         # aji_img_vk.cpp (AJI_IMG_VULKAN), all Vulkan.
         add_library(aji_vk SHARED src/aji_dml.cpp src/aji_conf.cpp src/onnx_shape.cpp src/vk/video.cpp
-            src/core/ort_dml.cpp src/aji_img_vk.cpp src/core/tiling.cpp ${AJI_HALF_SOURCES}
+            src/core/ort_dml.cpp src/aji_img_vk.cpp src/core/tiling.cpp src/core/frame_diff_host.cpp
+            ${AJI_HALF_SOURCES}
             $<TARGET_OBJECTS:aji_vk_core> $<TARGET_OBJECTS:aji_vk_shaders>
             $<TARGET_OBJECTS:aji_native_host>)
         target_include_directories(aji_vk
@@ -665,10 +694,10 @@ if(AJI_VULKAN)
         add_dependencies(aji_harness_dml aji_vk)
     else()
         # libaji_vk.so (Linux, Android): the image ABI on Vulkan (aji_img_vk.cpp) and the video ABI
-        # for Vulkan frames (aji_vk_frames.cpp: aji_create_vk, vk/video.h).
+        # for Vulkan frames and host frames (aji_vk_frames.cpp: aji_create_vk, aji_create, vk/video.h).
         find_package(Threads REQUIRED)
         add_library(aji_vk SHARED src/aji_img_vk.cpp src/aji_vk_frames.cpp src/vk/video.cpp src/aji_conf.cpp src/onnx_shape.cpp
-            src/core/tiling.cpp ${AJI_HALF_SOURCES}
+            src/core/tiling.cpp src/core/frame_diff_host.cpp ${AJI_HALF_SOURCES}
             $<TARGET_OBJECTS:aji_vk_core> $<TARGET_OBJECTS:aji_vk_shaders> $<TARGET_OBJECTS:aji_native_host>)
         target_include_directories(aji_vk PUBLIC include PRIVATE src)
         target_include_directories(aji_vk SYSTEM PRIVATE "${AJI_VK_INCLUDE}")
@@ -689,13 +718,15 @@ endif()
 # runners); `ctest -L gpu` needs an NVIDIA GPU. aji_kernel_test, the harnesses
 # and the sanity/*.py drivers take models or fixtures and are run by hand.
 enable_testing()
+add_executable(aji_encode_nvenc_pool_test sanity/encode_nvenc_pool_test.c)
+target_include_directories(aji_encode_nvenc_pool_test PRIVATE src)
 add_executable(aji_frame_graph_test sanity/frame_graph_test.cpp)
 target_include_directories(aji_frame_graph_test PRIVATE src include)
 add_executable(aji_rife_conf_test sanity/rife_conf_test.cpp src/aji_conf.cpp)
 target_include_directories(aji_rife_conf_test PRIVATE src)
 add_executable(aji_span_profile_test sanity/span_profile_test.cpp src/aji_conf.cpp)
 target_include_directories(aji_span_profile_test PRIVATE src)
-set(_cpu_tests aji_frame_graph_test aji_half_test aji_tiling_test aji_runtime_packs_test aji_rife_conf_test aji_span_profile_test
+set(_cpu_tests aji_encode_nvenc_pool_test aji_frame_graph_test aji_half_test aji_tiling_test aji_runtime_packs_test aji_rife_conf_test aji_span_profile_test
                aji_held_test aji_native_pack_test aji_native_lower_test aji_native_layout_test aji_native_forms_test aji_native_lifetime_test)
 if(AJI_CUDA)
     # CPU-only, but compiled with nvcc
@@ -710,6 +741,13 @@ foreach(test IN LISTS _cpu_tests)
 endforeach()
 if(AJI_CUDA)
     if(TARGET CUDA::cupti)
+        add_executable(aji_native_frame_buffers_test sanity/native_frame_buffers_test.cpp)
+        target_include_directories(aji_native_frame_buffers_test PRIVATE src)
+        target_link_libraries(aji_native_frame_buffers_test PRIVATE aji_cuda CUDA::cudart CUDA::cupti)
+        add_test(NAME aji_native_frame_buffers_test COMMAND aji_native_frame_buffers_test
+                 "${CMAKE_CURRENT_SOURCE_DIR}/sanity/native_frame_buffers.conf")
+        set_tests_properties(aji_native_frame_buffers_test PROPERTIES LABELS gpu SKIP_RETURN_CODE 77 ENVIRONMENT "AJI_NATIVE=on")
+
         add_executable(aji_native_img_release_test sanity/native_img_release_test.cpp)
         target_include_directories(aji_native_img_release_test PRIVATE include)
         target_link_libraries(aji_native_img_release_test PRIVATE aji_trt CUDA::cudart CUDA::cupti)
@@ -731,6 +769,8 @@ if(AJI_CUDA)
     set_tests_properties(aji_tile_pack_equivalence PROPERTIES LABELS gpu)
     add_test(NAME aji_image_single_tile_pages COMMAND aji_image_single_tile_test pages)
     set_tests_properties(aji_image_single_tile_pages PROPERTIES LABELS gpu SKIP_RETURN_CODE 77 ENVIRONMENT "AJI_NATIVE=on;AJI_IMG_TAIL_ROWS=64")
+    add_test(NAME aji_image_cold_esrgan_page COMMAND aji_image_single_tile_test cold-esrgan)
+    set_tests_properties(aji_image_cold_esrgan_page PROPERTIES LABELS gpu SKIP_RETURN_CODE 77 ENVIRONMENT "AJI_NATIVE=on;AJI_IMG_TAIL_ROWS=256")
     foreach(test IN ITEMS aji_pre_fusion_test aji_msb444_test aji_frame_diff_test aji_native_conv_test aji_native_gconv_test aji_native_tfm_test)
         add_test(NAME ${test} COMMAND ${test})
         set_tests_properties(${test} PROPERTIES LABELS gpu)

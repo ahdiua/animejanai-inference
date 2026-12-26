@@ -9,6 +9,7 @@
     half *sm = reinterpret_cast<half *>(smraw);
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
     int by = blockIdx.y;
+#ifndef AJI_GCONV_NO_BAT
     if constexpr (BAT) {
         const int b = by / p.tiles_y;
         by -= b * p.tiles_y;
@@ -19,6 +20,7 @@
         if (p.r2) p.r2 += op * p.r2s;
         if (p.ws) p.ws += op * p.coutp_all;
     }
+#endif
     const int tx0 = blockIdx.x * TW, ty0 = by * TH;
     const int iy0 = S * ty0 - 1, ix0 = S * tx0 - 1;
     const int och = grid_z / p.ksplit, kz = grid_z % p.ksplit;
@@ -95,8 +97,38 @@
 
     // epilogue: lane holds pixels g, g+8 of row `warp`, channels n*8 + 2tq, +1
     const int g = lane >> 2, tq = lane & 3, oy = ty0 + warp;
-    if (p.ksplit > 1 || p.outf) {
-        // fp32 partial sums to the workspace; k_gconv_reduce adds the bias and runs the epilogue
+    if (p.ksplit > 1 || (ACC && p.outf)) {
+        if constexpr (ACC) {
+            if (p.ksplit == 1) {
+                const half2 *bias = p.bias + och * COUTP / 2;
+#pragma unroll
+                for (int n = 0; n < NT; n++) {
+                    const float2 b = __half22float2(__ldg(bias + n * 4 + tq));
+#pragma unroll
+                    for (int h = 0; h < 2; h++) {
+                        const int ox = tx0 + g + h * 8;
+                        if (oy >= p.H || ox >= p.W) continue;
+                        float2 f = make_float2(accf[n][2 * h] + b.x, accf[n][2 * h + 1] + b.y);
+                        const size_t pix = (size_t)oy * p.W + ox;
+                        const int ch = och * COUTP + n * 8 + tq * 2;
+                        if (p.r1f) {
+                            const float2 r = *reinterpret_cast<const float2 *>(p.r1f + pix * p.r1fs + ch);
+                            f.x += r.x;
+                            f.y += r.y;
+                        }
+                        if (p.act == 1) {
+                            f.x = fmaxf(f.x, 0.f);
+                            f.y = fmaxf(f.y, 0.f);
+                        } else if (p.act == 2) {
+                            f.x = f.x < 0.f ? f.x * p.slopef : f.x;
+                            f.y = f.y < 0.f ? f.y * p.slopef : f.y;
+                        }
+                        *reinterpret_cast<float2 *>(p.dstf + pix * p.dstride + ch) = f;
+                    }
+                }
+                return;
+            }
+        }
 #pragma unroll
         for (int n = 0; n < NT; n++)
 #pragma unroll

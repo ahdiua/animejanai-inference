@@ -17,6 +17,17 @@
  *  - Vulkan frames (a context from aji_create_vk): aji_frame.plane[0] =
  *    aji_vk_image* (below); plane[1..2], stride[] and cu_stream are
  *    ignored.
+ *  - Host frames (a context from plain aji_create on Linux and Android:
+ *    aji_vk on libaji's own Vulkan device, aji_qnn): plane[0] = Y and
+ *    plane[1] = interleaved CbCr as CPU pointers, stride[0..1] in bytes
+ *    (at least a row's bytes); NV12, or P010 as little-endian u16 with
+ *    the 10 bits in the high bits. plane[2] and cu_stream are ignored.
+ *    Exactly `width` samples per row are read or written, never the
+ *    padding. Input planes are read before the call returns; output
+ *    planes are written by the time a ticket taken after the call
+ *    (aji_flush) completes, maybe from another thread, so keep them valid
+ *    and unread until then. RIFE, temporal models, aji_resize and
+ *    aji_copy_frame are Vulkan frames only.
  *
  * Two modes:
  *  - conf mode: create with conf_path/model_dir; aji_configure() selects
@@ -51,15 +62,38 @@ enum aji_format {
     AJI_FMT_P010 = 2,   /* 10-bit-in-16 (MSB) 4:2:0, interleaved CbCr */
     AJI_FMT_YUV444P16 = 3, /* 16-bit 4:4:4 planar: carries the model's
                               full-resolution chroma. Valid for input and
-                              output; TensorRT backend only. */
+                              output on CUDA and TensorRT. */
     AJI_FMT_RGB10A2 = 4,   /* packed 10-bit RGB (DXGI R10G10B10A2 / mpv
-                              x2bgr10: R in the low 10 bits). DirectML input
-                              only — what mpv hwuploads a 4:4:4 source to on
-                              D3D11. Already RGB, so the backend skips the
-                              YUV->RGB matrix; output is 4:2:0. */
+                              x2bgr10: R in the low 10 bits). D3D11 textures
+                              only. Input and output both use packed RGB,
+                              preserving full chroma resolution. */
     AJI_FMT_YUV444P10MSB = 5, /* 10-bit-in-16 (MSB) planar 4:4:4, CUDA */
     AJI_FMT_YUV444P12MSB = 6, /* 12-bit-in-16 (MSB) planar 4:4:4, CUDA */
+    AJI_FMT_BGRA8 = 7,     /* packed 8-bit B, G, R, A (DXGI B8G8R8A8_UNORM, a
+                              captured window). One plane: plane[0], stride[0].
+                              Full-range gamma-encoded RGB, fed to the model
+                              unchanged; matrix, range and siting are ignored.
+                              Alpha is ignored on input and written as 255.
+                              aji_infer only; input and output must both be
+                              packed (either order). Odd sizes through
+                              aji_configure_any. Easiest through the D3D11
+                              image calls below, on every Windows backend.
+                              CUDA: plane[0] is a CUdeviceptr, plane[0] and
+                              stride[0] 4-byte aligned; keep the same buffers
+                              from call to call (the chain is replayed as a
+                              CUDA graph captured against them; after a few
+                              changes of buffer it launches per call).
+                              DirectML/Vulkan: plane[0] is the shared
+                              ID3D11Texture2D, as for the other formats.
+                              Additive, no API_VERSION bump. */
+    AJI_FMT_RGBA8 = 8,     /* as AJI_FMT_BGRA8, in R, G, B, A order (DXGI
+                              R8G8B8A8_UNORM) */
 };
+
+static inline int aji_format_is_packed_rgb(int format)
+{
+    return format == AJI_FMT_BGRA8 || format == AJI_FMT_RGBA8;
+}
 
 static inline int aji_format_is_444(int format)
 {
@@ -140,7 +174,8 @@ typedef struct aji_frame {
     void *plane[3];           /* CUdeviceptr: Y, CbCr (4:2:0) or Y, Cb, Cr
                                  (4:4:4). DirectML: plane[0] is the
                                  ID3D11Texture2D*, plane[1] the subresource
-                                 index. */
+                                 index. Host frames: CPU pointers to Y and
+                                 CbCr. */
     ptrdiff_t stride[3];      /* bytes */
 } aji_frame;
 
@@ -164,6 +199,17 @@ AJI_EXPORT int aji_set_slot(aji_ctx *c, int slot);
 AJI_EXPORT int aji_configure(aji_ctx *c, int w, int h, double fps,
                              int *out_w, int *out_h);
 
+/* aji_configure that also accepts odd sizes, for packed RGB frames
+ * (AJI_FMT_BGRA8/RGBA8, aji_infer_d3d11): an odd width or height is padded by
+ * repeating the last column/row and cropped from the output; out_w/out_h are
+ * the cropped size. YUV frames of an odd size are refused at aji_infer, and odd
+ * sizes are refused (AJI_ERR_SHAPE) with a chain that has a resize step.
+ * aji_configure itself still refuses odd sizes. Every Windows backend; the
+ * dispatcher falls back to aji_configure for a backend without it. Additive,
+ * no API_VERSION bump. */
+AJI_EXPORT int aji_configure_any(aji_ctx *c, int w, int h, double fps,
+                                 int *out_w, int *out_h);
+
 /* Upscale one frame through the configured plan. Enqueues asynchronously
  * (TensorRT: on cu_stream; DirectML: on the shim's D3D12 queue) and may
  * return before the GPU finishes — the output is complete only once a
@@ -172,10 +218,10 @@ AJI_EXPORT int aji_configure(aji_ctx *c, int w, int h, double fps,
  * before the previous one completes is safe. Frame dims must match the
  * last aji_configure().
  *
- * The output format is independent of the input: any 4:2:0 input (NV12 or
- * P010) may be written as NV12, P010 (e.g. an 8-bit source to a 10-bit file,
- * or the reverse) or YUV444P16 (TensorRT only); the backend matrixes and
- * quantizes to the output format. */
+ * On DirectML, NV12, P010 and RGB10A2 each require a matching output
+ * format. BGRA8 and RGBA8 may use either packed 8-bit order on output.
+ * On CUDA and TensorRT, either 4:2:0 input (NV12 or P010) may be written as
+ * NV12, P010 or YUV444P16. The backend matrixes and quantizes to the output format. */
 AJI_EXPORT int aji_infer(aji_ctx *c, const aji_frame *in,
                          const aji_frame *out, void *cu_stream);
 
@@ -330,6 +376,63 @@ AJI_EXPORT int aji_frame_diff_marked(aji_ctx *c, const aji_frame *a,
                                      aji_frame_diff_result *out,
                                      void *cu_stream, uint64_t mark);
 
+/* ---- D3D11 textures, every Windows backend (additive; no API_VERSION bump).
+ * Exported by the dispatcher and aji_trt / aji_trtrtx / aji_dml / aji_vk;
+ * resolve optionally. One contract for all of them:
+ *
+ * Register a caller texture once, then run aji_infer_d3d11 per frame. The
+ * texture: an ID3D11Texture2D on the device passed as d3d11_device to
+ * aji_create (pass it on every backend; on CUDA it must be on the CUDA
+ * device's adapter), one mip, one array slice, no MSAA, format
+ * DXGI_FORMAT_B8G8R8A8_UNORM or R8G8B8A8_UNORM (AJI_FMT_BGRA8 / RGBA8), with
+ * the sharing flags aji_d3d11_caps asks for. access is AJI_D3D11_READ (an
+ * input) or AJI_D3D11_WRITE (an output, previous contents discarded).
+ *
+ *  - Ordering: D3D11 commands issued on the immediate context before
+ *    aji_infer_d3d11 are read by it; commands issued after it returns see the
+ *    output. No Flush and no aji_wait is needed for that. (CUDA maps and
+ *    unmaps the textures on cu_stream; DirectML/Vulkan flush the immediate
+ *    context, signal a fence on it, and queue a GPU wait on it for the
+ *    output, so everything queued on that context after the call, from any
+ *    thread, waits for the upscale. AJI_D3D11_OUT_WAIT=cpu makes them wait
+ *    on the CPU instead, for bisecting a driver.)
+ *  - Threading: aji_infer_d3d11 may use the device's immediate context
+ *    (DirectML/Vulkan do): call it on the thread that owns the context, or
+ *    turn on ID3D11Multithread protection. Register, unregister and configure
+ *    don't touch it.
+ *  - cu_stream: the CUDA stream on the CUDA backends; ignored elsewhere (NULL).
+ *  - aji_flush/aji_wait mean what they do for aji_infer. A caller needs them
+ *    only before unregistering, reconfiguring or destroying, or for timing.
+ *  - Unregister before releasing the texture (unregister waits for queued
+ *    work on DirectML/Vulkan; on CUDA, aji_wait on a ticket taken after the
+ *    last aji_infer_d3d11 first).
+ *  - Register again after every aji_configure: the dispatcher may move a
+ *    context from TensorRT-RTX to TensorRT there; it then releases the old
+ *    backend's images, and aji_infer_d3d11 on them returns AJI_ERR.
+ *  - aji_destroy releases images still registered; don't use them after it.
+ *  - The first call after aji_configure is slow (CUDA: the graph capture;
+ *    DirectML/Vulkan: shader compiles). */
+typedef struct aji_d3d11_image aji_d3d11_image;
+enum { AJI_D3D11_READ = 1, AJI_D3D11_WRITE = 2 };
+
+/* aji_d3d11_caps bits. AJI_D3D11_IMAGES: the image calls work on this
+ * context. AJI_D3D11_SHARED: textures MUST be created with
+ * D3D11_RESOURCE_MISC_SHARED | D3D11_RESOURCE_MISC_SHARED_NTHANDLE
+ * (DirectML/Vulkan open them on their D3D12 device); without it they must
+ * NOT be shared (CUDA registers plain textures). Query after aji_create. */
+enum { AJI_D3D11_IMAGES = 1, AJI_D3D11_SHARED = 2 };
+AJI_EXPORT int aji_d3d11_caps(aji_ctx *c);
+
+AJI_EXPORT aji_d3d11_image *aji_d3d11_register(aji_ctx *c, void *texture,
+                                               int access);
+AJI_EXPORT void aji_d3d11_unregister(aji_ctx *c, aji_d3d11_image *img);
+
+/* aji_infer from one registered texture into another: sizes must match the
+ * last aji_configure()/aji_configure_any()'s input and output (the caller's
+ * sizes). Enqueues like aji_infer; tickets work the same. */
+AJI_EXPORT int aji_infer_d3d11(aji_ctx *c, aji_d3d11_image *in,
+                               aji_d3d11_image *out, void *cu_stream);
+
 /* ---- Held-frame reuse: the decision engine (additive; no API_VERSION bump).
  * Exported by the dispatcher (aji.dll / libaji.so) only; resolve optionally.
  * Rule V2. D = aji_frame_diff's max_tile, fade = max |region_mean|, a = anchor
@@ -410,9 +513,10 @@ AJI_EXPORT int aji_held_set_trace(aji_held *h, const char *path);
  * for the frames' marks. Descriptors read during the call only. Returns AJI_OK
  * with *out written (also when out->error is set); AJI_ERR, with nothing
  * decided, only for bad args (a NULL, unknown flags, reserved not 0).
- * An anchor of another width, height or format than p counts as none
- * (UPSCALE, no comparison, no error), so a mid-stream change of the source
- * needs no reset. UPSCALE drops the anchor: upscale p and, unless damaged,
+ * A change in width, height, format or relevant color tags invalidates
+ * the anchor (UPSCALE, no comparison, no error). YUV compares matrix and
+ * range, plus chroma siting for 4:2:0. Packed 8-bit RGB ignores all three.
+ * UPSCALE drops the anchor. Upscale p and, unless damaged,
  * give a copy to aji_held_set_anchor. REUSE: emit the anchor's output for p. */
 AJI_EXPORT int aji_held_decide(aji_held *h, const aji_held_frame *p,
                                const aji_held_frame *n, const aji_held_frame *n2,

@@ -118,16 +118,17 @@ ctest --test-dir build -L cpu --output-on-failure    # the CPU-only tests
 `-rpath-link` lets the linker resolve the libav libraries' own dependencies (libswresample,
 ...), which are not on any default search path.
 
-Staging ships **five files only**, flat, so the assembler extracts them straight into
+Staging ships **six files only**, flat, so the assembler extracts them straight into
 `animejanai/inference/`:
 
 ```bash
-cp build/libaji.so build/libaji_trt.so build/libaji_vk.so build/aji_harness build/aji_kernel_test stage/
+cp build/libaji.so build/libaji_trt.so build/libaji_cuda.so build/libaji_vk.so build/aji_harness build/aji_kernel_test stage/
 tar --zstd -C stage -cf aji-linux-x64.tar.zst .
 ```
 
 Note what is **not** in that tarball: `aji_encode` and both DML targets (Windows-only). The
-Windows zip carries eight files. `libaji_vk.so` is the Vulkan backend for every GPU vendor:
+Windows zip carries nine files. `libaji_cuda.so` is the native CUDA kernels without TensorRT
+(the dispatcher loads it for `backend=CUDA` / `TensorRT` when `libaji_trt.so` can't load). `libaji_vk.so` is the Vulkan backend for every GPU vendor:
 Vulkan frames (`aji_create_vk`, mpv's `hwdec=vulkan`) and the image ABI; it needs no CUDA, so
 `backend=Vulkan` runs on AMD and Intel machines that can't load `libaji_trt.so`.
 
@@ -135,7 +136,9 @@ Vulkan frames (`aji_create_vk`, mpv's `hwdec=vulkan`) and the image ABI; it need
 plus the libav sonames it links (`libavcodec.so.63`, ...), with RPATH set to `$ORIGIN`, also
 flat for `animejanai/inference/`. It is its own asset so the player package does not carry
 ~100 MB of libav it never loads. Like the player, it still needs `LD_LIBRARY_PATH` to include
-the inference dir: `libaji_trt.so`'s RUNPATH points at system TensorRT/CUDA paths.
+the inference dir: `libaji_trt.so`'s RUNPATH points at system TensorRT/CUDA paths. It links
+cudart statically (as `aji_harness` does), so with no TensorRT installed it runs on
+`libaji_cuda.so` with the driver alone.
 
 The image is built by `build-image.yml` in `the-database/mpv-AnimeJaNai` from
 `build/Dockerfile.ubuntu2204`, and is shared with that repo's Linux release leg and the mpv

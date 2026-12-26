@@ -15,6 +15,7 @@
 
 #include "native/conv.h"
 #include "native/lower.h"
+#include "native/span_bulk.h"
 
 namespace ajinative {
 
@@ -30,6 +31,8 @@ public:
     int packed_links() const { return packed_links_; }
     bool enable_fp16_cache_order();
     bool enable_gate_projection();
+    bool enable_span_bulk();
+    void hd_frame_buffers(void *(&io)[2]) const;
     ~Executor();
     Executor(const Executor &) = delete;
     Executor &operator=(const Executor &) = delete;
@@ -43,8 +46,8 @@ public:
     size_t weight_bytes() const { return weight_bytes_; }
     size_t feature_buffer_count() const { return buffers_.size(); }
     cudaError_t run(const void *in, void *out, cudaStream_t s) const { return run(in, out, in_w(), in_h(), s); }
-    // An input up to the size created for (w <= in_w(), h <= in_h(), multiples of the model's
-    // pixel-unshuffle factor): the buffers and tile variants of the created size serve it.
+    // Smaller inputs can use the same buffers and tile variants if the model accepts their size.
+    bool accepts(int w, int h) const { return w <= in_w() && h <= in_h() && !grid_.mismatch(w, h, u_); }
     cudaError_t run(const void *in, void *out, int w, int h, cudaStream_t s) const;
 
 private:
@@ -61,13 +64,15 @@ private:
     const void *ptr(int t, const void *in, void *out) const;
     std::vector<std::unique_ptr<Weights>> weights_;
     std::vector<Step> steps_;
+    std::vector<SpanMaps> span_maps_;  // Body steps 1 through the fused gate, at W_ x H_ only
     std::vector<void *> buffers_;  // owned
     std::vector<void *> tensor_;   // feature id -> buffer
     int H_ = 0, W_ = 0, out_w_ = 0, out_h_ = 0, u_ = 1;
+    InputGrid grid_;
     size_t bytes_ = 0, weight_bytes_ = 0;
     std::vector<void *> fp8_owned_;
     int packed_links_ = 0;
-    bool fused_projection_ = false;
+    bool fused_projection_ = false, rgb_fits_ = false;
 };
 
 }  // namespace ajinative

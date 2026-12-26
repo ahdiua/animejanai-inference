@@ -27,9 +27,9 @@ import unittest
 WIDTH, HEIGHT, FRAMES = 128, 96, 6
 
 
-def command(args):
+def command(args, *, cwd=None):
     result = subprocess.run([str(arg) for arg in args], capture_output=True,
-                            timeout=60)
+                            timeout=60, cwd=cwd)
     if result.returncode:
         raise AssertionError(
             f"Command failed ({result.returncode}): {args}\n"
@@ -97,10 +97,13 @@ class EncoderDecodeTests(unittest.TestCase):
 
     def encode(self, name, source, decoder, ten_bit=False, extra=()):
         output = self.directory / f'{name}.mkv'
+        # The backend cleans stale engines in its model directory (default ".").
+        # Never let this test operate on the caller's engine cache.
         command([self.binary, '--input', source, '--output', output,
-                 '--conf', self.config, '--decoder', decoder, '--vcodec', 'ffv1',
+                 '--conf', self.config, '--model-dir', self.directory,
+                 '--decoder', decoder, '--vcodec', 'ffv1',
                  '--pix-fmt', 'yuv420p10' if ten_bit else 'yuv420p',
-                 '--progress', 'none', '--overwrite', *extra])
+                 '--progress', 'none', '--overwrite', *extra], cwd=self.directory)
         stream = json.loads(command(
             ['ffprobe', '-v', 'error', '-select_streams', 'v:0', '-show_streams',
              '-of', 'json', output]))['streams'][0]

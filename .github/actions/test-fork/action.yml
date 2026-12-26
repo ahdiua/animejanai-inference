@@ -1,0 +1,27 @@
+name: Test fork tools
+description: Run the deployment, wizard, packaging and release tests without a GPU.
+runs:
+  using: composite
+  steps:
+    - name: Check scripts and install test dependencies
+      shell: bash
+      run: |
+        for script in deploy.sh generate_cmd.sh scripts/*.sh packaging/ubuntu24/runtime/{aji_encode,aji_harness,aji_kernel_test,ffmpeg,ffprobe,trtexec,runtime-info.sh}; do
+          bash -n "$script"
+        done
+        sudo apt-get update
+        sudo apt-get install -y --no-install-recommends python3-venv g++ pkg-config ffmpeg libavformat-dev libavcodec-dev libavutil-dev
+        source scripts/runtime-versions.sh
+        python3 -m venv "$RUNNER_TEMP/aji-script-tests"
+        "$RUNNER_TEMP/aji-script-tests/bin/python" -m pip install --only-binary=:all: \
+          "numpy==$AJI_NUMPY_VERSION" "onnx==$AJI_ONNX_VERSION"
+    - name: Test the wizard, installation, packaging and release policies
+      shell: bash
+      run: |
+        python="$RUNNER_TEMP/aji-script-tests/bin/python"
+        "$python" -c 'import numpy, onnx'
+        cc -std=c11 -fsanitize=undefined -fno-sanitize-recover=undefined -Isrc \
+          sanity/encode_nvenc_pool_test.c -o "$RUNNER_TEMP/aji-nvenc-pool-test"
+        "$RUNNER_TEMP/aji-nvenc-pool-test"
+        "$python" -B -m unittest -v sanity.test_generate_cmd sanity.test_deploy \
+          sanity.test_package_download sanity.test_prune_prereleases

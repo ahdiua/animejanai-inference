@@ -12,10 +12,25 @@ on:
     tags: ['v*']
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
+  tests:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/test-fork
+      - name: Check release tag before building
+        env:
+          REQUESTED_TAG: ${{ inputs.release_tag }}
+          GH_TOKEN: ${{ github.token }}
+        run: bash scripts/runtime-release-tag.sh
+
   package:
+    needs: tests
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     strategy:
@@ -30,9 +45,8 @@ jobs:
     steps:
       - name: Check out source
         uses: actions/checkout@v7
-
-      - name: Test download retry handling
-        run: python3 sanity/test_package_download.py
+        with:
+          persist-credentials: false
 
       - name: Build self-contained runtime archive
         run: |
@@ -68,6 +82,9 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - name: Download runtime archives
         uses: actions/download-artifact@v8
         with:
@@ -81,50 +98,37 @@ jobs:
           sha256sum --check -- *.sha256
           ls -lh -- *.tar.zst *.sha256
 
-      - name: Resolve release metadata
-        id: release
+          for sm in 89 120; do
+            files=(animejanai-ubuntu24-x86_64-sm"${sm}"-*.tar.zst)
+            [[ ${#files[@]} -eq 1 && -s "${files[0]}.sha256" ]]
+            tar --zstd -xOf "${files[0]}" --wildcards '*/BUILD-DEPENDENCIES.txt' > "deps-$sm"
+            test -s "deps-$sm"
+          done
+          diff -u deps-89 deps-120
+
+      - name: Create a new release
         env:
           REQUESTED_TAG: ${{ inputs.release_tag }}
+          GH_TOKEN: ${{ github.token }}
         run: |
-          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
-            release_tag="${GITHUB_REF_NAME}"
-            prerelease=false
-          elif [[ -n "${REQUESTED_TAG}" ]]; then
-            release_tag="${REQUESTED_TAG}"
-            prerelease=true
-          else
-            release_tag="runtime-r${GITHUB_RUN_NUMBER}.${GITHUB_RUN_ATTEMPT}-${GITHUB_SHA::7}"
-            prerelease=true
+          # Recheck under the publishing/cleanup lock. Use create, never update.
+          tag=$(bash scripts/runtime-release-tag.sh)
+          flags=(--verify-tag)
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
+            flags=(--prerelease --latest=false --target "$GITHUB_SHA")
           fi
-          echo "tag=${release_tag}" >> "${GITHUB_OUTPUT}"
-          echo "prerelease=${prerelease}" >> "${GITHUB_OUTPUT}"
+          gh release create "$tag" --repo "$GITHUB_REPOSITORY" "${flags[@]}" \
+            --title "Ubuntu 24.04 runtime $tag" \
+            --notes "Ubuntu 24.04 runtime for Ada (sm89) and Blackwell (sm120) from $GITHUB_SHA.
+          Workflow run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" \
+            release-assets/*.tar.zst release-assets/*.sha256
 
-      - name: Publish GitHub release
-        uses: softprops/action-gh-release@v3
-        with:
-          tag_name: ${{ steps.release.outputs.tag }}
-          name: Ubuntu 24.04 runtime ${{ steps.release.outputs.tag }}
-          target_commitish: ${{ github.sha }}
-          prerelease: ${{ steps.release.outputs.prerelease }}
-          draft: false
-          fail_on_unmatched_files: true
-          body: |
-            Automated runtime release from `${{ github.sha }}`.
+      - name: Test runtime retention policy
+        if: github.event_name == 'workflow_dispatch' && inputs.release_tag == ''
+        run: python3 -B sanity/test_prune_prereleases.py
 
-            Includes TensorRT builder packages for Ada `sm89` and Blackwell `sm120`.
-            Workflow run: https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}
-          files: |
-            release-assets/*.tar.zst
-            release-assets/*.sha256
-
-      - name: Check out cleanup script
-        if: steps.release.outputs.prerelease == 'true'
-        uses: actions/checkout@v7
-        with:
-          path: cleanup-source
-
-      - name: Keep only the newest prerelease and its tag
-        if: steps.release.outputs.prerelease == 'true'
+      - name: Prune superseded automatic runtime prereleases
+        if: github.event_name == 'workflow_dispatch' && inputs.release_tag == ''
         env:
           GH_TOKEN: ${{ github.token }}
-        run: python3 cleanup-source/scripts/prune-prereleases.py --apply
+        run: python3 -B scripts/prune-prereleases.py --apply

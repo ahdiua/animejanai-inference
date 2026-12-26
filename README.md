@@ -19,7 +19,7 @@
 |------|------|
 | 全面环境自检 | 检测 GPU 驱动、CUDA、TensorRT、FFmpeg、编译工具链与模型是否齐全 |
 | 一键全自动安装 | CUDA 13.x + TensorRT 11.x + BtbN FFmpeg + NVENC 修复 + 编译 |
-| NVIDIA 官方源管理 | 清理 AutoDL 等平台旧源、配置 NVIDIA Network Repo |
+| NVIDIA 官方源管理 | 校验 NVIDIA keyring、备份相关配置并更新 Network Repo |
 | NVENC 容器多卡修复 | 编译 `libnvenc_fix.so`，解决容器环境 NVENC 报错 |
 | 模型下载 | 按 conf 布局下载到 `~/models`（含 APISR、Anime 6B 与 fp16 RIFE），与 Runtime 包使用同一份清单和 SHA256 |
 | 旧安装迁移 | `--migrate`：按校验和把旧版短文件名模型改名为 conf 名称，列出旧的手工 Engine，确认后才删除 |
@@ -33,7 +33,11 @@
 ./deploy.sh --check    # 仅环境诊断
 ```
 
-源码安装的模型布局与 Runtime 包相同：`~/models/<conf 中的模型名>.onnx` 与
+这两个向导使用 Python 3.10+ 标准库。首次部署可运行 `./deploy.sh --all`，从旧版更新后请用
+`./deploy.sh --build` 重新编译，确保 `build/aji_profile` 与 `aji_encode` 版本一致。
+模型导入和转换需要单独的 `.venv`，可用 `./deploy.sh --venv` 配置。
+
+源码安装与 Runtime 共用模型目录结构，分别存放在 `~/models/<conf 中的模型名>.onnx` 与
 `~/models/rife/rife_v<版本>.onnx`。
 
 > [!IMPORTANT]
@@ -55,23 +59,29 @@
 7. 解码器与像素格式
 8. 音轨 / 字幕、输出缩放、关闭静止帧复用、改用 TensorRT 对比（`native=off`）
 
-自定义 RIFE、自定义模型和 `native=off` 会写入与脚本同目录的任务配置
-`run_encode.conf`（Slot 9001，重新生成时覆盖）。4x 模型（Slot 2004、2006 及名称含
-`4x` 的自定义模型）自动加入 `--pipeline-depth 2`；1080p 输入会输出 8K，可在输出设置中缩小。
+每次生成都会把当前方案存到独立的 `run_encode.<随机串>.conf`，自定义任务使用 Slot 9001。
+新任务会替换 `run_encode.sh`，已启动的任务继续使用各自的配置。任务结束且不再需要重跑时，
+可手动删除相应快照。内置 Sharp、`native=off`、FP8 等设置会保留。
+4x 模型默认加 `--pipeline-depth 2`，可将最终高度设为 2160，避免输出 8K。
+
+向导按每个输入的实际分辨率和帧率选择处理链。Slot 1003 上限为 31 fps，60 fps 视频请选
+匹配的方案，例如 Slot 1001 的第 3 条链可处理 1080p 以内、最高 61 fps 的视频。
+无法匹配时，向导列出相关文件并停止，已有脚本不受影响。
 
 ```sh
-./generate_cmd.sh              # 直接运行
-./deploy.sh --gen              # 或从 deploy.sh 菜单进入
+./generate_cmd.sh
+./generate_cmd.sh "第 1 话.mkv" "第 2 话.mkv"   # 也可直接传入输入文件
+./deploy.sh --gen --trtexec /path/to/trtexec
 ```
 
-> [!TIP]
-> 详细的手动部署步骤请参阅 [DEPLOY.md](DEPLOY.md)。
+更多说明见 [部署与排错指南](DEPLOY.md) 和 [脚本维护说明](scripts/README.md)。
 
 ## Ubuntu 24.04 免安装 Runtime 包
 
 Runtime 包适合直接部署到 AutoDL、云 GPU 容器或 Ubuntu 24.04 x86_64 主机。包内已经
 包含全部 ONNX / RIFE 模型、FFmpeg、CUDA Runtime、TensorRT 运行库、`trtexec` 和对应架构的
-TensorRT Builder Resource；宿主机只需安装兼容的 NVIDIA 驱动。
+TensorRT Builder Resource。宿主机需要兼容的 NVIDIA 驱动。交互式向导还需要
+`python3`（3.10+），无需 pip 或第三方包。直接运行 `./aji_encode` 不依赖 Python。
 
 ### 1. 选择并下载包
 
@@ -106,8 +116,9 @@ bash ./run_encode.sh
 
 ### 4. 手动运行 `aji_encode`
 
-包根目录的 `./aji_encode` 启动器会设置动态库路径，并补齐包内的配置文件、模型目录、
-RIFE 模型目录和 `trtexec`：
+包根目录的 `./aji_encode` 会配置动态库，分别为缺省的配置文件、模型目录、RIFE 目录及
+`trtexec` 补值。Slot 按 `--slot`、环境变量 `AJI_SLOT`、1003 的顺序选择，传入自定义
+`--conf` 时也遵循这个顺序。直连 `--engine` 模式保留原始参数。
 
 ```sh
 ./aji_encode \
@@ -324,6 +335,9 @@ Things the header can't tell you:
   + `DirectML.dll` for DirectML; `nvinfer_11`, `nvinfer_plugin_11`,
   `nvonnxparser_11`, `cudart64_13`, the builder resource for the GPU's SM and
   `trtexec` for TensorRT (`trtexec` can be passed explicitly instead).
+  `AJI_IMG_CUDA` (`aji_cuda`) needs none of these, only the NVIDIA driver: it
+  runs the models the native CUDA kernels take (3 channels, dynamic input size,
+  sm_80+ GPU) and refuses the rest.
 - **First TensorRT load builds an engine** — minutes, once per model, tile
   size, GPU and TensorRT version; later loads hit the cache (`cache_dir`, or
   the model's directory). `aji_img_load` blocks through the build by default;

@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 
 #include "native/conv.h"
 #include "native/device.h"
@@ -53,7 +54,10 @@ bool full_spanf3(const Plan &plan)
 // The executor at the frame size.
 class LoweredFrame : public FrameNet {
 public:
-    LoweredFrame(std::unique_ptr<Executor> e, std::string w) : ex(std::move(e)), what(std::move(w)) {}
+    LoweredFrame(std::unique_ptr<Executor> e, std::string w) : ex(std::move(e)), what(std::move(w))
+    {
+        ex->hd_frame_buffers(rgb_);
+    }
     cudaError_t run(const void *in, void *out, cudaStream_t s) override { return ex->run(in, out, s); }
     int out_w() const override { return ex->out_w(); }
     int out_h() const override { return ex->out_h(); }
@@ -72,9 +76,36 @@ public:
     {
         cudaFree(pin);
         cudaFree(pout);
+        cudaFree(strip);
     }
     cudaError_t run(const void *in, void *out, cudaStream_t s) override
     {
+        const int tr = net->tail_rows();
+        if (tr > 0) {
+            cudaError_t e = cudaSuccess;
+            const void *src = in;
+            if (pin) {
+                e = img_pad_reflect(in, w, h, pin, pw, ph, s);
+                src = pin;
+            }
+            if (e == cudaSuccess) e = net->body(src, false, pw, ph, s);
+            const size_t ow = (size_t)w * S, oh = (size_t)h * S, pow_ = (size_t)pw * S;
+            for (int r0 = 0; r0 < h && e == cudaSuccess; r0 += tr) {
+                const int r1 = std::min(ph, r0 + tr);
+                const size_t strip_h = (size_t)(r1 - r0) * S;
+                const size_t copy_h = (size_t)(std::min(h, r1) - r0) * S;
+                e = net->tail(pw, ph, r0, r1, strip, false, s);
+                for (int c = 0; c < 3 && e == cudaSuccess; c++) {
+                    char *dst_p = (char *)out + (c * ow * oh + (size_t)r0 * S * ow) * 2;
+                    const char *src_p = (const char *)strip + c * pow_ * strip_h * 2;
+                    if (!pin)
+                        e = cudaMemcpyAsync(dst_p, src_p, ow * copy_h * 2, cudaMemcpyDeviceToDevice, s);
+                    else
+                        e = cudaMemcpy2DAsync(dst_p, ow * 2, src_p, pow_ * 2, ow * 2, copy_h, cudaMemcpyDeviceToDevice, s);
+                }
+            }
+            return e;
+        }
         if (!pin) return net->run(in, false, out, false, w, h, s);
         cudaError_t e = img_pad_reflect(in, w, h, pin, pw, ph, s);
         if (e == cudaSuccess) e = net->run(pin, false, pout, false, pw, ph, s);
@@ -91,7 +122,7 @@ public:
 
     std::unique_ptr<ImgNet> net;
     int w = 0, h = 0, pw = 0, ph = 0, S = 1;
-    void *pin = nullptr, *pout = nullptr;
+    void *pin = nullptr, *pout = nullptr, *strip = nullptr;
     size_t pad_bytes = 0;
     std::string what;
 };
@@ -125,10 +156,10 @@ public:
         return ex->device_bytes() + (in16 ? (size_t)3 * maxw * maxh * 2 : 0) + (out16 ? (size_t)3 * maxw * maxh * sc * sc * 2 : 0);
     }
     size_t weight_bytes() const override { return ex->weight_bytes(); }
-    bool accepts(int w, int h) const override { return w > 0 && h > 0 && w <= maxw && h <= maxh && w % u == 0 && h % u == 0; }
+    bool accepts(int w, int h) const override { return ex->accepts(w, h); }
 
     std::unique_ptr<Executor> ex;
-    int sc = 1, u = 1, maxw = 0, maxh = 0;
+    int sc = 1, maxw = 0, maxh = 0;
     void *in16 = nullptr, *out16 = nullptr;
     std::string what;
 };
@@ -148,7 +179,6 @@ std::unique_ptr<ImgNet> build_lowered(const OnnxGraph &g, int max_w, int max_h, 
     auto n = std::make_unique<LoweredImg>();
     n->ex = std::move(ex);
     n->sc = plan.depth_to_space / plan.unshuffle;
-    n->u = plan.unshuffle;
     n->maxw = max_w;
     n->maxh = max_h;
     n->what = describe(plan);
@@ -172,6 +202,7 @@ std::unique_ptr<FrameNet> FrameNet::lowered(const Plan &plan, int w, int h, cuda
     if (ex->packed_links()) description += ", " + std::to_string(ex->packed_links()) + " packed feature maps";
     if (reordered) description += ", FP16 alternating tile rows";
     if (fused) description += ", fused gate and projection";
+    if (reordered && ex->enable_span_bulk()) description += ", FP16 TMA";
     return std::make_unique<LoweredFrame>(std::move(ex), std::move(description));
 }
 
@@ -189,16 +220,26 @@ std::unique_ptr<FrameNet> FrameNet::image(const OnnxGraph &g, int w, int h, cuda
     if (w < 1 || h < 1) return fail("bad frame size", true);
 
     // The probe: the model's size rule and its buffers per input pixel (they scale with the area;
-    // what does not makes the estimate high, not low).
+    // what does not makes the estimate high, not low). Models that split the upscale tail (ESRGAN)
+    // do so in default_tail_rows() strips; probe with a strip proportional to the frame height
+    // (rounded up to a multiple of 4 so unshuffle rounding never under-estimates).
     constexpr int P = 128;
-    std::unique_ptr<ImgNet> probe = ImgNet::create(g, P, P, s, why);
+    const int tail_rows = default_tail_rows();
+    int probe_tail = 0;
+    if (tail_rows > 0 && h > tail_rows) {
+        const int scaled = (P * tail_rows + h - 1) / h;
+        probe_tail = std::clamp((scaled + 3) / 4 * 4, 4, P - 4);
+    }
+    std::unique_ptr<ImgNet> probe = ImgNet::create(g, P, P, s, why, probe_tail);
     if (!probe) return nullptr;
     int a = 1;
     while (a <= 64 && !probe->accepts(a, a)) a *= 2;
     if (a > 64) return fail("no input size rule found", false);
     const int pw = (w + a - 1) / a * a, ph = (h + a - 1) / a * a, S = probe->scale();
     const bool pad = pw != w || ph != h;
-    const size_t pad_bytes = pad ? (size_t)3 * pw * ph * 2 * (1 + (size_t)S * S) : 0;
+    const bool probe_split = probe->tail_rows() > 0;
+    const size_t strip_bytes = probe_split ? (size_t)3 * pw * S * std::min(ph, tail_rows) * S * 2 : 0;
+    const size_t pad_bytes = (pad ? (size_t)3 * pw * ph * 2 * (probe_split ? 1 : (1 + (size_t)S * S)) : 0) + strip_bytes;
     const double per_px = (double)(probe->device_bytes() - probe->weight_bytes()) / ((double)P * P);
     const double need = (double)probe->weight_bytes() + per_px * pw * ph + (double)pad_bytes;
     probe.reset();
@@ -212,7 +253,7 @@ std::unique_ptr<FrameNet> FrameNet::image(const OnnxGraph &g, int w, int h, cuda
                     true);
 
     auto f = std::make_unique<ImageFrame>();
-    f->net = ImgNet::create(g, pw, ph, s, why);
+    f->net = ImgNet::create(g, pw, ph, s, why, tail_rows);
     if (!f->net) {
         if (size_only) *size_only = true;  // the probe built, so the size is what failed
         return nullptr;
@@ -223,13 +264,30 @@ std::unique_ptr<FrameNet> FrameNet::image(const OnnxGraph &g, int w, int h, cuda
     f->pw = pw;
     f->ph = ph;
     f->S = S;
+    const int tr = f->net->tail_rows();
+    if (tr > 0) {
+        const size_t sb = (size_t)3 * pw * S * tr * S * 2;
+        if (cudaMalloc(&f->strip, sb) != cudaSuccess) {
+            cudaGetLastError();
+            return fail("out of GPU memory for the tail strip", true);
+        }
+        f->pad_bytes += sb;
+    }
     if (pad) {
-        if (cudaMalloc(&f->pin, (size_t)3 * pw * ph * 2) != cudaSuccess ||
-            cudaMalloc(&f->pout, (size_t)3 * pw * ph * S * S * 2) != cudaSuccess) {
+        const size_t ib = (size_t)3 * pw * ph * 2;
+        if (cudaMalloc(&f->pin, ib) != cudaSuccess) {
             cudaGetLastError();
             return fail("out of GPU memory for the padded frame", true);
         }
-        f->pad_bytes = pad_bytes;
+        f->pad_bytes += ib;
+        if (tr <= 0) {
+            const size_t ob = (size_t)3 * pw * ph * S * S * 2;
+            if (cudaMalloc(&f->pout, ob) != cudaSuccess) {
+                cudaGetLastError();
+                return fail("out of GPU memory for the padded frame", true);
+            }
+            f->pad_bytes += ob;
+        }
     }
     f->what = f->net->describe() + ", whole frame" + (pad ? " padded to " + std::to_string(pw) + "x" + std::to_string(ph) : std::string()) +
               ", " + mb(f->device_bytes());

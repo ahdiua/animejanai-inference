@@ -335,14 +335,17 @@ RuntimePacks parse_runtime_packs(const std::string &text, const std::string &dir
             }
             if (key == "format") {
                 ok = j.num(&format);
-            } else if (key == "trt" || key == "trtrtx") {
+            } else if (key == "trt" || key == "trtrtx" || key == "qnn" || key == "qnn_prepare") {
                 std::string s;
                 ok = j.str(&s);
-                (key == "trt" ? v.trt : v.trtrtx) = resolve(dir, s);
-            } else if (key == "trt_builder") {
+                (key == "trt" ? v.trt : key == "trtrtx" ? v.trtrtx : key == "qnn" ? v.qnn : v.qnn_prepare) =
+                    resolve(dir, s);
+            } else if (key == "trt_builder" || key == "qnn_htp") {
+                std::vector<std::string> &list = key == "trt_builder" ? v.trt_builder : v.qnn_htp;
                 j.ws();
                 if (j.p >= j.end || *j.p != '[') {
-                    ok = j.fail("trt_builder must be an array of strings");
+                    ok = j.fail(key == "trt_builder" ? "trt_builder must be an array of strings"
+                                                     : "qnn_htp must be an array of strings");
                     break;
                 }
                 j.p++;
@@ -354,7 +357,7 @@ RuntimePacks parse_runtime_packs(const std::string &text, const std::string &dir
                         std::string s;
                         if (!(ok = j.str(&s)))
                             break;
-                        v.trt_builder.push_back(resolve(dir, s));
+                        list.push_back(resolve(dir, s));
                         j.ws();
                         if (j.p < j.end && *j.p == ',') {
                             j.p++;
@@ -476,8 +479,8 @@ bool preload_backend_deps(const char *stem, std::string *err, std::string *what)
     if (!strcmp(stem, "aji_trtrtx")) {
         if (rp.trtrtx.empty())
             return true;
-        // aji_trtrtx imports cudart too: from the TensorRT-RTX pack, else
-        // from the TensorRT one
+        // cudart from the TensorRT-RTX pack, else from the TensorRT one, when
+        // the build names one (Windows builds import none since CUDA 13)
         const char *cudart = AJI_PACK_CUDART;
         std::string cudart_dir = rp.trtrtx;
         if (*cudart && !file_exists(rp.trtrtx + SEP + cudart) && !rp.trt.empty())
