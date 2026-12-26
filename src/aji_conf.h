@@ -41,6 +41,13 @@ struct AjiChainConf {
                                                // resolution, then upscale every
                                                // frame (default; faster than
                                                // interpolating upscaled frames)
+
+    bool rife_enabled() const {
+        return rife && rife_factor_den > 0 && rife_factor_num > rife_factor_den;
+    }
+    bool invalid_rife_factor() const {
+        return rife && (rife_factor_den <= 0 || rife_factor_num < rife_factor_den);
+    }
 };
 
 struct AjiSlotConf {
@@ -83,9 +90,18 @@ std::string aji_format_steps(const std::vector<AjiLogStep> &steps);
 // ONNX basename for a RIFE selector. An empty result means the combination is unsupported.
 std::string aji_rife_model_name(int code, bool ensemble);
 
-// Loads path (missing file = built-in defaults only). Returns false only on
-// hard errors; *err gets the message.
-bool aji_conf_load(const char *path, AjiConf *out, std::string *err);
+// The task generator also needs the original settings, including keys the
+// current backend ignores. Section and key names are normalized by read_ini.
+struct AjiConfSource {
+    using Section = std::map<std::string, std::string>;
+    Section global;
+    std::map<int, Section> slots;
+};
+
+// Missing file = built-in defaults only. When requesting a source snapshot,
+// an unreadable file is an error (never silently generate a different task).
+bool aji_conf_load(const char *path, AjiConf *out, std::string *err,
+                   AjiConfSource *source = nullptr);
 
 // Returns the first model in the chain whose <name>.onnx is absent from
 // model_dir, or "" if all are present (empty names are no-op steps). Chain

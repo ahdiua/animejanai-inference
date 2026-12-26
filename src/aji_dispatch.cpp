@@ -625,8 +625,10 @@ extern "C" AJI_EXPORT int aji_rife_factor_for_config(
     const std::string model_dir = params->model_dir ? params->model_dir : ".";
     const AjiChainConf *chain =
         aji_select_chain(conf, slot, model_dir, w, h, fps, nullptr);
-    if (!chain || !chain->rife || !params->rife_model_dir ||
-        !params->rife_model_dir[0])
+    // Unit factors are inactive. Keep invalid requests visible so offline
+    // callers can reject them before starting an engine build.
+    if (!chain || (!chain->rife_enabled() && !chain->invalid_rife_factor()) ||
+        !params->rife_model_dir || !params->rife_model_dir[0])
         return 0;
     if (num)
         *num = chain->rife_factor_num;

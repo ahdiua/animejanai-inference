@@ -2404,7 +2404,7 @@ static int configure_even(aji_ctx *c, int w, int h, double fps, int *out_w, int 
     // RIFE-first would feed interpolated frames into the temporal model's
     // window; interpolate the upscaled frames instead.
     const bool rife_before = chain->rife_before_upscale && n_temporal == 0;
-    if (chain->rife && chain->rife_before_upscale && n_temporal)
+    if (chain->rife_enabled() && chain->rife_before_upscale && n_temporal)
         c->log_steps.push_back("RIFE before upscale is not supported with a "
                                "temporal model; interpolating after upscale");
 
@@ -2413,7 +2413,7 @@ static int configure_even(aji_ctx *c, int w, int h, double fps, int *out_w, int 
     // smaller frame (order: resize -> RIFE -> upscale). The filter applies it
     // to source frames via aji_resize; the upscale chain then starts here at
     // the work resolution. Rife-after and no-RIFE paths are unaffected.
-    const bool rife_first_mode = chain->rife && !c->rife_model_dir.empty() &&
+    const bool rife_first_mode = chain->rife_enabled() && !c->rife_model_dir.empty() &&
                                  rife_before;
     if (rife_first_mode && !chain->models.empty()) {
         int ww, wh;
@@ -2590,7 +2590,7 @@ static int configure_even(aji_ctx *c, int w, int h, double fps, int *out_w, int 
     }
 #endif
 
-    if (chain->rife) {
+    if (chain->rife_enabled()) {
         if (!c->rife_model_dir.empty()) {
             // RIFE-first interpolates at the work resolution (source, or the
             // hoisted pre-RIFE downscale); the upscale models then run on every

@@ -80,7 +80,7 @@ bool parse_resolution(const std::string &s, double *w, double *h)
     return true;
 }
 
-using Section = std::map<std::string, std::string>;
+using Section = AjiConfSource::Section;
 
 struct IniFile {
     std::map<std::string, Section> sections;  // section names lowered
@@ -107,7 +107,7 @@ bool read_ini(const char *path, IniFile *out)
         std::string key = lower(strip(t.substr(0, eq)));
         out->sections[cur][key] = strip(t.substr(eq + 1));
     }
-    return true;
+    return !f.bad();
 }
 
 AjiChainConf parse_chain(const Section &sec, int chain)
@@ -423,18 +423,27 @@ const AjiChainConf *aji_select_chain(const AjiConf &conf, int slot,
     return nullptr;
 }
 
-bool aji_conf_load(const char *path, AjiConf *out, std::string *err)
+bool aji_conf_load(const char *path, AjiConf *out, std::string *err, AjiConfSource *source)
 {
     *out = AjiConf();
     add_builtin_slots(out);
 
     IniFile ini;
-    if (!path || !read_ini(path, &ini))
-        return true;  // missing conf = built-ins only (matches lenient py read)
+    if (source)
+        *source = {};
+    if (!path || !read_ini(path, &ini)) {
+        if (!source)
+            return true;  // missing conf = built-ins only (matches lenient py read)
+        if (err)
+            *err = "cannot read configuration";
+        return false;
+    }
 
     auto git = ini.sections.find("global");
     if (git != ini.sections.end()) {
         const Section &g = git->second;
+        if (source)
+            source->global = g;
         int version = 1;
         auto vit = g.find("config_version");
         if (vit != g.end())
@@ -472,9 +481,10 @@ bool aji_conf_load(const char *path, AjiConf *out, std::string *err)
         int slot = std::atoi(sec.first.c_str() + 5);
         if (slot <= 0)
             continue;
+        if (source)
+            source->slots[slot] = sec.second;
         out->slots[slot] = parse_slot(sec.second);  // file replaces built-in
     }
 
-    (void)err;
     return true;
 }

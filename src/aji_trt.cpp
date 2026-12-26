@@ -1601,8 +1601,7 @@ static int configure_even(aji_ctx *c, int w, int h, double fps, int *out_w, int 
     const bool rife_before = chain->rife_before_upscale && n_temporal == 0;
     // A factor of 1 (the conf default when only chain_N_rife=yes is set)
     // adds no frames: don't build or run RIFE for it.
-    const bool rife_requested = chain->rife && chain->rife_factor_den > 0 &&
-                                chain->rife_factor_num > chain->rife_factor_den;
+    const bool rife_requested = chain->rife_enabled();
     if (rife_requested && chain->rife_before_upscale && n_temporal)
         c->log_steps.push_back("RIFE before upscale is not supported with a "
                                "temporal model; interpolating after upscale");

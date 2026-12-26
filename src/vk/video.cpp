@@ -699,7 +699,7 @@ int VkVideo::configure(int w, int h, double fps, int *out_w, int *out_h)
         steps_.push_back(std::move(s));
     }
     if (steps_.empty()) {
-        if (!chain->rife) return passthrough("");
+        if (!chain->rife_enabled()) return passthrough("");
         if (host_) return passthrough("RIFE needs Vulkan frames, not host frames; interpolation disabled");
         if (rife_dir_.empty()) return passthrough("RIFE requested by the chain but no rife model dir is configured; interpolation disabled");
         // RIFE alone: no upscale (0, as the D3D12 path), the interpolation at the source size
@@ -712,7 +712,7 @@ int VkVideo::configure(int w, int h, double fps, int *out_w, int *out_h)
         return 0;
     }
     if ((cw & 1) || (ch & 1)) return passthrough("the chain's output size is odd: passthrough");
-    if (chain->rife) {
+    if (chain->rife_enabled()) {
         if (host_) {
             log_steps_.push_back("RIFE needs Vulkan frames, not host frames; interpolation disabled");
         } else if (rife_dir_.empty()) {

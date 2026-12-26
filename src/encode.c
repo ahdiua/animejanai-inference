@@ -81,6 +81,8 @@
 #include <libswscale/swscale.h>
 
 #include "aji.h"
+#include "encode_input.h"
+#include "encode_nvenc_pool.h"
 
 /* ---- error-check macros -------------------------------------------------- */
 
@@ -1059,8 +1061,7 @@ static int open_input(enc_ctx *c)
     AV(avformat_find_stream_info(c->ifmt, NULL));
 
     const AVCodec *vcodec = NULL;
-    int vidx = av_find_best_stream(c->ifmt, AVMEDIA_TYPE_VIDEO, -1, -1,
-                                   &vcodec, 0);
+    int vidx = encode_video_stream(c->ifmt, &vcodec);
     if (vidx < 0) { loge("no video stream found"); goto fail; }
     c->vstream = vidx;
 
@@ -1071,8 +1072,8 @@ static int open_input(enc_ctx *c)
     /* libaji needs even frame dims (4:2:0 chroma, and its kernels); odd
      * sources (853x480, ...) are padded with a replicated edge column/row
      * and the result cropped back */
-    c->pad_r = c->src_w & 1;
-    c->pad_b = c->src_h & 1;
+    c->pad_r = encode_even_size(c->src_w) - c->src_w;
+    c->pad_b = encode_even_size(c->src_h) - c->src_h;
     if (c->pad_r || c->pad_b) {
         loge("odd frame size %dx%d: padding to %dx%d for the engine",
              c->src_w, c->src_h, c->src_w + c->pad_r, c->src_h + c->pad_b);
@@ -1147,8 +1148,7 @@ static int open_input(enc_ctx *c)
              c->src_sar.num, c->src_sar.den, qw, qh);
     }
 
-    c->out_fps = av_guess_frame_rate(c->ifmt, vst, NULL);
-    if (c->out_fps.num == 0) c->out_fps = (AVRational){24000, 1001};
+    c->out_fps = encode_frame_rate(c->ifmt, vst);
     /* Output frames keep the source frames' own timestamps (variable frame
      * rate sources stay in sync with their audio), all streams shifted by the
      * input's start time so the output starts at 0 */
@@ -2009,37 +2009,26 @@ static AVBufferRef *make_pool(enc_ctx *c, enum AVPixelFormat sw, int w, int h,
  * valid for NVENC (zero-copy) and carry a hw_frames_ctx for scale_cuda. */
 static void parse_vquality(const char *s, AVDictionary **d);
 
-/* How many frames of a fixed-size CUDA pool the encoder can hold at once.
- * NVENC holds at most its input surfaces, which FFmpeg's nvenc sizes from
- * the options: rc-lookahead + B-frame interval + 5 with a lookahead, else
- * the B-frame interval + 4 (B-frames, when not given, counted at the most
- * any preset uses), an explicit -surfaces when larger, at most 64; plus a
- * little slack. Sizing for that instead of a flat 48 keeps a 4x model's 8K
- * output pool from taking ~3 GB more VRAM than the encoder can use. Other
- * encoders keep the flat 48. */
+/* Initial capacity for frames retained by the encoder. */
 static int encoder_held_frames(const enc_ctx *c)
 {
     if (!is_nvenc(c->o.vcodec))
         return 48;
     AVDictionary *d = NULL;
     parse_vquality(c->o.vquality, &d);
-    const AVDictionaryEntry *e;
-    int la = (e = av_dict_get(d, "rc-lookahead", NULL, 0)) ? atoi(e->value) : 0;
-    int bf = (e = av_dict_get(d, "bf", NULL, 0)) ? atoi(e->value) : 7;
-    int surfaces = (e = av_dict_get(d, "surfaces", NULL, 0)) ? atoi(e->value) : 0;
+    const AVDictionaryEntry *la = av_dict_get(d, "rc-lookahead", NULL, 0);
+    const AVDictionaryEntry *bf = av_dict_get(d, "bf", NULL, 0);
+    const AVDictionaryEntry *surfaces = av_dict_get(d, "surfaces", NULL, 0);
+    int n = nvenc_pool_frames(la ? la->value : NULL, bf ? bf->value : NULL,
+                              surfaces ? surfaces->value : NULL);
     av_dict_free(&d);
-    if (bf < 0 || bf > 7) bf = 7;
-    if (la < 0) la = 0;
-    int n = la > 0 ? la + bf + 1 + 5 : bf + 1 + 4;
-    if (surfaces > n) n = surfaces;
-    if (n > 64) n = 64;
-    return n + 4;
+    return n;
 }
 
 static int init_aji_pool(enc_ctx *c)
 {
     /* cover in-flight ring/RIFE frames plus those the encoder holds
-     * (encoder_held_frames) — the CUDA pool is fixed-size. Held frame
+     * (encoder_held_frames). Held frame
      * reuse keeps one more: the anchor's output, after its slot has gone
      * (reused frames share its buffer and take none). */
     c->aji_pool = make_pool(c, c->sw_fmt, c->up_w, c->up_h,

@@ -354,7 +354,11 @@ else()
     endif()
     if(FFMPEG_FOUND)
         find_package(Threads REQUIRED)    # --preview-session's stdin reader
+        # CPU-only configuration and stream inspection for generate_cmd.sh.
+        add_executable(aji_profile src/aji_profile.cpp src/aji_conf.cpp)
+        target_link_libraries(aji_profile PRIVATE PkgConfig::FFMPEG)
         add_executable(aji_encode src/encode.c)
+        add_dependencies(aji_encode aji_profile)
         # The driver is loaded when first used (encode_cuda_dl.h), as /DELAYLOAD does on Windows:
         # the binary starts without the NVIDIA driver (--backend vulkan on AMD / Intel). cudart is
         # static (it loads the driver itself), so no libcudart.so: aji_cuda runs without the
@@ -714,13 +718,15 @@ endif()
 # runners); `ctest -L gpu` needs an NVIDIA GPU. aji_kernel_test, the harnesses
 # and the sanity/*.py drivers take models or fixtures and are run by hand.
 enable_testing()
+add_executable(aji_encode_nvenc_pool_test sanity/encode_nvenc_pool_test.c)
+target_include_directories(aji_encode_nvenc_pool_test PRIVATE src)
 add_executable(aji_frame_graph_test sanity/frame_graph_test.cpp)
 target_include_directories(aji_frame_graph_test PRIVATE src include)
 add_executable(aji_rife_conf_test sanity/rife_conf_test.cpp src/aji_conf.cpp)
 target_include_directories(aji_rife_conf_test PRIVATE src)
 add_executable(aji_span_profile_test sanity/span_profile_test.cpp src/aji_conf.cpp)
 target_include_directories(aji_span_profile_test PRIVATE src)
-set(_cpu_tests aji_frame_graph_test aji_half_test aji_tiling_test aji_runtime_packs_test aji_rife_conf_test aji_span_profile_test
+set(_cpu_tests aji_encode_nvenc_pool_test aji_frame_graph_test aji_half_test aji_tiling_test aji_runtime_packs_test aji_rife_conf_test aji_span_profile_test
                aji_held_test aji_native_pack_test aji_native_lower_test aji_native_layout_test aji_native_forms_test aji_native_lifetime_test)
 if(AJI_CUDA)
     # CPU-only, but compiled with nvcc
