@@ -16,22 +16,17 @@ has_option() {
 }
 
 arguments=("$@")
-if ! has_option --conf "${arguments[@]}" && ! has_option --engine "${arguments[@]}"; then
-    arguments+=(--conf "${RUNTIME_ROOT}/animejanai.conf")
-    arguments+=(--model-dir "${RUNTIME_ROOT}/onnx")
-    arguments+=(--rife-model-dir "${RUNTIME_ROOT}/onnx/rife")
-    if ! has_option --slot "${arguments[@]}"; then
-        arguments+=(--slot "${AJI_SLOT:-1003}")
-    fi
-elif has_option --conf "${arguments[@]}"; then
+if ! has_option --engine "${arguments[@]}"; then
+    has_option --conf "${arguments[@]}" \
+        || arguments+=(--conf "${RUNTIME_ROOT}/animejanai.conf")
+    has_option --slot "${arguments[@]}" \
+        || arguments+=(--slot "${AJI_SLOT:-1003}")
     has_option --model-dir "${arguments[@]}" \
         || arguments+=(--model-dir "${RUNTIME_ROOT}/onnx")
     has_option --rife-model-dir "${arguments[@]}" \
         || arguments+=(--rife-model-dir "${RUNTIME_ROOT}/onnx/rife")
-fi
-
-if ! has_option --trtexec "${arguments[@]}"; then
-    arguments+=(--trtexec "${RUNTIME_ROOT}/bin/trtexec.real")
+    has_option --trtexec "${arguments[@]}" \
+        || arguments+=(--trtexec "${RUNTIME_ROOT}/bin/trtexec.real")
 fi
 
 exec "${RUNTIME_ROOT}/build/aji_encode" "${arguments[@]}"

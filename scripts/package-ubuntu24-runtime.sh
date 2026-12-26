@@ -105,6 +105,11 @@ if [[ "${ID:-}" != "ubuntu" || "${VERSION_ID:-}" != "24.04" ]]; then
     exit 1
 fi
 
+# shellcheck source=scripts/runtime-versions.sh
+source "$SCRIPT_DIR/runtime-versions.sh"
+MODEL_TOOL="$SCRIPT_DIR/aji_tools/assets.py"
+MODEL_MANIFEST="$SCRIPT_DIR/runtime-models.tsv"
+
 run_root() {
     if [[ "$(id -u)" -eq 0 ]]; then
         "$@"
@@ -116,110 +121,53 @@ run_root() {
     fi
 }
 
-download() {
-    local url="$1"
-    local destination="$2"
-    local attempt request_url separator delay status=1
-    for attempt in 1 2 3 4 5; do
-        request_url="${url}"
-        # Ask GitHub for a fresh release redirect after a failed request instead
-        # of repeatedly fetching a potentially cached gateway error/expired URL.
-        if ((attempt > 1)) && [[ "${url}" == https://github.com/*/releases/download/* ]]; then
-            separator='?'
-            [[ "${url}" != *\?* ]] || separator='&'
-            request_url="${url}${separator}aji_retry=$(date +%s)-${RANDOM}-${attempt}"
-        fi
-        echo "Downloading $(basename "${destination}") (attempt ${attempt}/5): ${url}"
-        if curl --fail --location --connect-timeout 30 --speed-limit 1 --speed-time 60 \
-            --output "${destination}.part" "${request_url}"; then
-            if [[ -s "${destination}.part" ]]; then
-                mv "${destination}.part" "${destination}" || return 1
-                return 0
-            fi
-            echo "Empty download: ${url}" >&2
-            status=1
-        else
-            status=$?
-        fi
-        rm -f -- "${destination}.part"
-        if ((attempt < 5)); then
-            delay=$((5 * (1 << (attempt - 1))))
-            echo "Download failed (exit ${status}); retrying in ${delay}s: ${url}" >&2
-            sleep "${delay}"
-        fi
-    done
-    echo "Download failed after 5 attempts: ${url}" >&2
-    return "${status}"
-}
+# shellcheck source=scripts/runtime-inputs.sh
+source "$SCRIPT_DIR/runtime-inputs.sh"
+runtime_inputs
 
-install_dependencies() {
+install_dependencies() (
     local dep_tmp
-    dep_tmp="$(mktemp -d)"
+    dep_tmp=$(mktemp -d)
+    trap 'rm -rf -- "$dep_tmp"' EXIT
     run_root apt-get update
     run_root apt-get install -y --no-install-recommends \
         ca-certificates curl gnupg git build-essential cmake ninja-build pkg-config \
         patchelf p7zip-full python3 python3-venv xz-utils zstd
-
-    download \
-        "https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/x86_64/cuda-keyring_1.1-1_all.deb" \
-        "${dep_tmp}/cuda-keyring.deb"
-    run_root dpkg -i "${dep_tmp}/cuda-keyring.deb"
+    download_pinned "$AJI_KEYRING_2404_URL" "$dep_tmp/cuda-keyring.deb" "$AJI_KEYRING_2404_SHA256"
+    run_root dpkg -i "$dep_tmp/cuda-keyring.deb"
     run_root apt-get update
-
-    local cuda_suffix
-    cuda_suffix="$(apt-cache search --names-only '^cuda-nvcc-13-[0-9]+$' \
-        | awk '{print $1}' | sed 's/^cuda-nvcc-//' | sort -V | tail -n1)"
-    if [[ -z "${cuda_suffix}" ]]; then
-        echo "No CUDA 13 nvcc package was found in the NVIDIA repository." >&2
-        return 1
-    fi
-    # A check links libnvinfer only; trtexec and the other TensorRT libraries are
-    # packaged, not built against.
-    local -a tensorrt_packages=(tensorrt-dev libnvinfer-bin)
-    [[ "${CHECK_ONLY}" -eq 0 ]] || tensorrt_packages=(libnvinfer-dev)
-    echo "Installing CUDA ${cuda_suffix//-/.} build components and TensorRT 11"
-    run_root apt-get install -y --no-install-recommends \
-        "cuda-nvcc-${cuda_suffix}" \
-        "cuda-cudart-dev-${cuda_suffix}" \
-        "cuda-driver-dev-${cuda_suffix}" \
-        "${tensorrt_packages[@]}"
+    run_root apt-get install -y --no-install-recommends "${build_packages[@]}"
     run_root ldconfig
-    rm -rf "${dep_tmp}"
-}
+)
 
 if [[ "${INSTALL_DEPS}" -eq 1 ]]; then
     install_dependencies
 fi
 
-for command_name in cmake ninja curl patchelf 7z zstd pkg-config; do
+for command_name in cmake ninja curl patchelf 7z zstd pkg-config python3; do
     if ! command -v "${command_name}" >/dev/null 2>&1; then
         echo "Missing required command: ${command_name} (use --install-deps)" >&2
         exit 1
     fi
 done
 
-NVCC="$(command -v nvcc || true)"
-if [[ -z "${NVCC}" && -x /usr/local/cuda/bin/nvcc ]]; then
-    NVCC=/usr/local/cuda/bin/nvcc
-fi
-if [[ -z "${NVCC}" ]]; then
-    NVCC="$(find /usr/local -maxdepth 3 -type f -path '*/cuda-*/bin/nvcc' \
-        -print 2>/dev/null | sort -V | tail -n1)"
-fi
-if [[ -z "${NVCC}" ]]; then
-    echo "nvcc was not found (use --install-deps)." >&2
+# Validate all rows up front. Process substitution would discard read errors.
+MODEL_ROWS=$(python3 -B "$MODEL_TOOL" "$MODEL_MANIFEST")
+PACKAGE_VERSIONS=$(installed_packages)
+CUDA_PREFIX="/usr/local/cuda-$AJI_CUDA_RELEASE"
+NVCC="$CUDA_PREFIX/bin/nvcc"
+if [[ ! -x "$NVCC" ]]; then
+    echo "Missing pinned CUDA compiler: $NVCC" >&2
     exit 1
 fi
 
-TRTEXEC="$(command -v trtexec || true)"
-if [[ -z "${TRTEXEC}" ]]; then
-    for candidate in /usr/src/tensorrt/bin/trtexec /usr/bin/trtexec; do
-        if [[ -x "${candidate}" ]]; then
-            TRTEXEC="${candidate}"
-            break
-        fi
-    done
-fi
+TRTEXEC=""
+for candidate in /usr/src/tensorrt/bin/trtexec /usr/bin/trtexec; do
+    if [[ -x "$candidate" ]]; then
+        TRTEXEC=$(readlink -f "$candidate")
+        break
+    fi
+done
 if [[ -z "${TRTEXEC}" && "${CHECK_ONLY}" -eq 0 ]]; then
     echo "trtexec was not found (install libnvinfer-bin)." >&2
     exit 1
@@ -247,9 +195,7 @@ trap cleanup EXIT
 
 FFMPEG_ROOT="${WORK_DIR}/ffmpeg"
 FFMPEG_ARCHIVE="${WORK_DIR}/ffmpeg.tar.xz"
-download \
-    "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-n8.1-latest-linux64-gpl-shared-8.1.tar.xz" \
-    "${FFMPEG_ARCHIVE}"
+download_pinned "$FFMPEG_TAR_N81_URL" "$FFMPEG_ARCHIVE" "$FFMPEG_N81_SHA256"
 mkdir -p "${FFMPEG_ROOT}"
 tar -xJf "${FFMPEG_ARCHIVE}" -C "${FFMPEG_ROOT}" --strip-components=1
 for pc_file in "${FFMPEG_ROOT}"/lib/pkgconfig/*.pc; do
@@ -262,7 +208,7 @@ CUDACXX="${NVCC}" \
 cmake -B "${BUILD_DIR}" -S "${PROJECT_ROOT}" -G Ninja \
     -DCMAKE_BUILD_TYPE=Release \
     -DAJI_TRT_ROOT=/usr \
-    -DCMAKE_CUDA_ARCHITECTURES="${GPU_ARCH}-real"
+    "${arch_options[@]}"
 
 if [[ "${CHECK_ONLY}" -eq 1 ]]; then
     cmake --build "${BUILD_DIR}" --parallel "$(nproc)"
@@ -279,25 +225,38 @@ if [[ "${CHECK_ONLY}" -eq 1 ]]; then
     fi
     LD_LIBRARY_PATH="${FFMPEG_ROOT}/lib:${BUILD_DIR}" \
         "${BUILD_DIR}/aji_encode" --help >/dev/null
+    LD_LIBRARY_PATH="${FFMPEG_ROOT}/lib" \
+        "${BUILD_DIR}/aji_profile" snapshot "${PROJECT_ROOT}/packaging/ubuntu24/runtime/animejanai.conf" 1003 >/dev/null
     echo "Check passed: sm${GPU_ARCH} build and CPU tests (GPU tests were built, not run)."
     exit 0
 fi
 
 cmake --build "${BUILD_DIR}" --parallel "$(nproc)" \
-    --target aji aji_trt aji_encode aji_harness aji_kernel_test
+    --target aji aji_trt aji_encode aji_profile aji_harness aji_kernel_test
 
 PACKAGE_NAME="animejanai-ubuntu24-x86_64-sm${GPU_ARCH}-${PACKAGE_VERSION}"
 STAGE_ROOT="${WORK_DIR}/${PACKAGE_NAME}"
 mkdir -p "${STAGE_ROOT}/build" "${STAGE_ROOT}/bin" "${STAGE_ROOT}/lib" \
     "${STAGE_ROOT}/onnx/rife" "${STAGE_ROOT}/licenses"
 
-for output in libaji.so libaji_trt.so aji_encode aji_harness aji_kernel_test; do
+for output in libaji.so libaji_trt.so aji_encode aji_profile aji_harness aji_kernel_test; do
     if [[ ! -e "${BUILD_DIR}/${output}" ]]; then
         echo "Expected build output is missing: ${output}" >&2
         exit 1
     fi
     cp -a "${BUILD_DIR}/${output}" "${STAGE_ROOT}/build/"
 done
+if [[ "$GPU_ARCH" == 89 || "$GPU_ARCH" == 120 ]]; then
+    "$CUDA_PREFIX/bin/cuobjdump" --list-elf "$STAGE_ROOT/build/libaji_trt.so" > "$WORK_DIR/elf-list"
+    targets=$(grep -oE 'sm_[0-9]+[a-z]?' "$WORK_DIR/elf-list" | sort -u)
+    [[ "$targets" == "sm_$GPU_ARCH" ]] || { echo "Unexpected CUDA targets: $targets" >&2; exit 1; }
+    "$CUDA_PREFIX/bin/cuobjdump" --gpu-architecture "sm_$GPU_ARCH" --dump-elf-symbols \
+        "$STAGE_ROOT/build/libaji_trt.so" > "$WORK_DIR/elf-symbols"
+    for symbol in k_conv3x3 k_post_fused; do
+        grep -q "$symbol" "$WORK_DIR/elf-symbols" || { echo "Missing sm_$GPU_ARCH kernel: $symbol" >&2; exit 1; }
+    done
+    stat -c '%n: %s bytes' "$STAGE_ROOT/build/libaji_trt.so"
+fi
 cp -a "${TRTEXEC}" "${STAGE_ROOT}/bin/trtexec.real"
 cp -a "${FFMPEG_ROOT}/bin/ffmpeg" "${STAGE_ROOT}/bin/ffmpeg.real"
 cp -a "${FFMPEG_ROOT}/bin/ffprobe" "${STAGE_ROOT}/bin/ffprobe.real"
@@ -309,10 +268,14 @@ ln -s ffprobe.real "${STAGE_ROOT}/bin/ffprobe"
 find_library_path() {
     local soname="$1"
     local result
-    result="$(ldconfig -p 2>/dev/null | awk -v name="${soname}" '$1 == name { print $NF; exit }')"
-    if [[ -z "${result}" || ! -e "${result}" ]]; then
-        result="$(find /usr /usr/local -type f -name "${soname}*" \
-            -print -quit 2>/dev/null)"
+    if [[ "$soname" == libcudart.so.* ]]; then
+        result="$CUDA_PREFIX/lib64/$soname"
+    else
+        result="/usr/lib/x86_64-linux-gnu/$soname"
+        # Builder resource DSOs may carry only the full version suffix.
+        if [[ ! -e "$result" ]]; then
+            result=$(find /usr/lib/x86_64-linux-gnu -type f -name "$soname.*" -print -quit)
+        fi
     fi
     if [[ -z "${result}" || ! -e "${result}" ]]; then
         echo "Required library was not found: ${soname}" >&2
@@ -346,6 +309,7 @@ copy_library_family libcudart.so.13
 
 for elf_file in \
     "${STAGE_ROOT}/build/aji_encode" \
+    "${STAGE_ROOT}/build/aji_profile" \
     "${STAGE_ROOT}/build/aji_harness" \
     "${STAGE_ROOT}/build/aji_kernel_test"; do
     patchelf --set-rpath '$ORIGIN:$ORIGIN/../lib' "${elf_file}"
@@ -357,72 +321,20 @@ patchelf --set-rpath '$ORIGIN/../lib' "${STAGE_ROOT}/bin/ffprobe.real"
 
 # Models: the shared manifest (scripts/runtime-models.tsv) names every file,
 # its digest and source, the same list deploy.sh installs for source builds.
-# shellcheck source=scripts/model-assets.sh
-source "${PROJECT_ROOT}/scripts/model-assets.sh"
-
 MODEL_PYTHON="${WORK_DIR}/model-converter/bin/python"
-model_python() {
-    if [[ ! -x "${MODEL_PYTHON}" ]]; then
-        python3 -m venv "${WORK_DIR}/model-converter"
-        "${WORK_DIR}/model-converter/bin/pip" install --disable-pip-version-check \
-            --no-cache-dir 'numpy==2.5.2' 'onnx==1.22.0'
-    fi
-}
-
-stage_model() {
-    local kind="$1" file="$2" sha="$3" url="$4" mirror="$5"
-    local local_path="${LOCAL_MODELS_DIR}/${file}"
-    local staged_path="${STAGE_ROOT}/onnx/${file}"
-    mkdir -p "$(dirname "${staged_path}")"
-    if [[ -s "${local_path}" ]]; then
-        echo "Using local model: ${file}"
-        cp -aL "${local_path}" "${staged_path}"
-    else
-        case "${kind}" in
-            onnx)
-                download "${url}" "${staged_path}" ||
-                    { [[ "${mirror}" != "-" ]] && download "${mirror}" "${staged_path}"; }
-                ;;
-            apisr)
-                if [[ -s "${PROJECT_ROOT}/models/${file}" ]]; then
-                    cp -aL "${PROJECT_ROOT}/models/${file}" "${staged_path}"
-                else
-                    model_python
-                    "${MODEL_PYTHON}" "${PROJECT_ROOT}/tools/prepare_apisr.py" \
-                        --output "${staged_path}"
-                fi
-                ;;
-            rife)
-                # one archive holds every version: download it once
-                local archive
-                archive="${WORK_DIR}/$(basename "${url}")"
-                [[ -s "${archive}" ]] || download "${url}" "${archive}"
-                model_python
-                aji_rife_extract "${archive}" "${file}" "${staged_path}" \
-                    "${MODEL_PYTHON}" "$(mktemp -d "${WORK_DIR}/rife.XXXXXX")"
-                ;;
-        esac
-    fi
-    if ! aji_sha_ok "${staged_path}" "${sha}"; then
-        echo "Checksum mismatch for ${file}" >&2
-        exit 1
-    fi
-}
-
 while IFS=$'\t' read -r -u 3 _group kind file sha url mirror; do
     stage_model "${kind}" "${file}" "${sha}" "${url}" "${mirror}"
-done 3< <(aji_model_rows)
+done 3<<< "$MODEL_ROWS"
 
-cp -a "${PROJECT_ROOT}/packaging/ubuntu24/runtime/." "${STAGE_ROOT}/"
-cp -a "${PROJECT_ROOT}/generate_cmd.sh" "${STAGE_ROOT}/generate_cmd.sh"
-chmod +x "${STAGE_ROOT}/aji_encode" "${STAGE_ROOT}/ffmpeg" \
-    "${STAGE_ROOT}/ffprobe" "${STAGE_ROOT}/trtexec" \
-    "${STAGE_ROOT}/aji_harness" "${STAGE_ROOT}/aji_kernel_test" \
-    "${STAGE_ROOT}/runtime-info.sh" "${STAGE_ROOT}/generate_cmd.sh"
+stage_launchers
 
-TRT_VERSION="$(dpkg-query -W -f='${Version}' libnvinfer11 2>/dev/null || true)"
-CUDA_VERSION="$(${NVCC} --version | sed -n 's/.*release \([^,]*\).*/\1/p' | head -n1)"
-TRT_VERSION="${TRT_VERSION:-11}"
+TRT_VERSION=$AJI_TRT_VERSION
+CUDA_VERSION=$AJI_CUDA_RELEASE
+{
+    printf '%s\n' "$PACKAGE_VERSIONS"
+    printf 'ffmpeg-url=%s\nffmpeg-sha256=%s\n' "$FFMPEG_TAR_N81_URL" "$FFMPEG_N81_SHA256"
+    printf 'cuda-keyring-sha256=%s\n' "$AJI_KEYRING_2404_SHA256"
+} > "$STAGE_ROOT/BUILD-DEPENDENCIES.txt"
 sed -i \
     -e "s/@GPU_ARCH@/sm${GPU_ARCH}/g" \
     -e "s/@PACKAGE_VERSION@/${PACKAGE_VERSION}/g" \
@@ -445,7 +357,9 @@ find "${FFMPEG_ROOT}" -maxdepth 2 -type f \
 )
 
 export LD_LIBRARY_PATH="${STAGE_ROOT}/build:${STAGE_ROOT}/lib"
-for elf_file in "${STAGE_ROOT}/build/aji_encode" \
+"$STAGE_ROOT/generate_cmd.sh" --help >/dev/null
+"$STAGE_ROOT/build/aji_profile" snapshot "$STAGE_ROOT/animejanai.conf" 1003 >/dev/null
+for elf_file in "${STAGE_ROOT}/build/aji_encode" "${STAGE_ROOT}/build/aji_profile" \
                 "${STAGE_ROOT}/build/libaji_trt.so" \
                 "${STAGE_ROOT}/bin/trtexec.real"; do
     missing="$(ldd "${elf_file}" 2>&1 | awk '/not found/ && $1 != "libcuda.so.1" {print}')"
@@ -512,4 +426,4 @@ echo
 echo "Runtime package created:"
 du -h "${ARCHIVE_PATH}" "${ARCHIVE_PATH}.sha256"
 echo "GPU builder architecture: sm${GPU_ARCH}"
-echo "Models: 6 upscale + RIFE v4.26/v4.25"
+echo "Models: $(wc -l <<< "$MODEL_ROWS") verified ONNX files"

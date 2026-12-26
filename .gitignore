@@ -12,3 +12,10 @@ sanity/saxpy
 build-win-release/
 build-win-arm64/
 build-win-trt11*/
+
+# Python model tools and local wizard output
+/.venv/
+__pycache__/
+/run_encode.sh
+/run_encode.*.conf
+/run_encode.conf
